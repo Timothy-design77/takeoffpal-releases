@@ -6,7 +6,7 @@ name: Site health
 # check: page /health-check, host github-actions-health-check. This repo is public, so the runs cost nothing.
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/15 * * * *'  # every 15 minutes (UTC)
   workflow_dispatch:
 
 permissions: {}
