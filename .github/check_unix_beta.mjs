@@ -96,6 +96,7 @@ async function launch(project, native = false) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   endpoint = new URL(url).origin;
+  assert.equal(new URL(url).hostname, '127.0.0.1', 'The app window URL is not on loopback');
   token = new URLSearchParams(new URL(url).hash.slice(1)).get('session');
   assert.ok(token, 'Application browser URL has its local session');
   while ((await api('/api/v1/startup')).status !== 'ready') {
