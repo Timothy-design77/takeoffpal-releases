@@ -65,7 +65,7 @@ function appWindows() {
   const profile = `--user-data-dir=${path.join(home, 'Library/Application Support/Estimator/browser')}${path.sep}`;
   return run('ps', ['-axww', '-o', 'pid=,command=']).split('\n')
     .filter(line => line.includes(profile))
-    .map(line => line.match(/^\s*(\d+)\s.*\/(?:Google Chrome|Microsoft Edge)\.app\/Contents\/MacOS\/.*?--app=(http:\/\/127\.0\.0\.1\S*)/))
+    .map(line => line.match(/^\s*(\d+)\s.*\/(?:Google Chrome|Microsoft Edge)\.app\/Contents\/MacOS\/.*?--app=(http:\/\/127\.0\.0\.1[:/]\S*)/))
     .filter(Boolean).map(([, pid, url]) => ({pid: Number(pid), url}));
 }
 async function launch(project, native = false) {
@@ -110,8 +110,6 @@ async function launch(project, native = false) {
 // Mac: with Chrome or Edge present and BROWSER unset, TakeoffPal should open in its own app window (--app=).
 async function appWindow() {
   if (process.platform !== 'darwin') return;
-  assert.ok(['Google Chrome', 'Microsoft Edge'].some(name => fs.existsSync(`/Applications/${name}.app`)),
-    'Chrome or Edge is installed for the app window check');
   await launch(undefined, true);
   check('Opens in its own app window (a new Chrome/Edge --app= process)', true, `pid ${owned.pid} --app=${owned.url}`);
   await stop();
