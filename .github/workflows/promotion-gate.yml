@@ -36,7 +36,7 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
   TAG: ${{ inputs.tag }}
-  GUARD_TOOLS_COMMIT: '2ca2391c8c052e8100eb6196f91c17e35f51d221'  # Estimator's reviewed verifier (tools/guard, tools/qualify, tools/release)
+  GUARD_TOOLS_COMMIT: '5c23ac34acf0634ac425dedcda281d33448100c3'  # Estimator's reviewed verifier (tools/guard, tools/qualify, tools/release)
   LEGAL_APPROVER_KEY: ''        # Tim's legal approval public key, once made (GUARD-SPEC 7)
   MODEL_POLICY_PUBLIC_KEY: ''   # the release signer's model-policy public key, once made (OPS-PLAN 3.3)
 

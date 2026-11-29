@@ -97,6 +97,7 @@ _TS_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'|`(?:[^`\\]|
 _TS_COMMENT = re.compile(r'/\*.*?\*/|(?<![:"\'`\\])//[^\n]*', re.S)
 # Text between a tag's ">" (not "=>" or "->") and the next "<": JSX text holds no code punctuation.
 _JSX_TEXT = re.compile(r'(?<![=\-])>([^<>{}`=;()\[\]]*[A-Za-z][^<>{}`=;()\[\]]*)<')
+_JSX_INLINE = re.compile(r'</?(?:b|i|em|strong|small|u|mark|code|span|abbr|sub|sup)(?:\s[^<>{}]*)?>')
 _IMPORT = re.compile(r'^\s*(?:import|export)\b[^\n]*\bfrom\s+[\'"][^\'"]+[\'"];?\s*$|^\s*import\s+[\'"][^\'"]+[\'"]', re.M)
 
 
@@ -114,6 +115,10 @@ def ts_strings(text: str) -> list[tuple[int, int, str]]:
         return match.group(0) if inside else blank(match)
 
     code = _TS_COMMENT.sub(outside, code)
+    # JSX reads as rendered too: inline elements join their text ("Be<b>ta</b>" is "Beta"). Only tag-shaped inline
+    # elements are removed (a letter right after "<" and a closing ">"), outside string literals.
+    spans = [(m.start(), m.end()) for m in _TS_STRING.finditer(code)]
+    code = _JSX_INLINE.sub(lambda m: m.group(0) if any(a <= m.start() < b for a, b in spans) else '', code)
     found = []
     for pattern, group in ((_TS_STRING, 0), (_JSX_TEXT, 1)):
         for match in pattern.finditer(code):
