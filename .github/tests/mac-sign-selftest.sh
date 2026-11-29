@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Self-test for .github/sign-and-notarize-mac.sh with Apple's tools stubbed (runs on Linux or macOS, no secrets, no
+# network). Proves: no secrets -> the unsigned DMG and exit 0; some secrets -> exit 1; all secrets -> every Mach-O
+# signed deepest first (entitlements only on the reader's executables), then the app, the DMG, notarize, staple and
+# verify, in that order, with no secret in the output; and a refusal for a certificate not in the LLC's name, a notary
+# rejection, and Gatekeeper not saying "Notarized Developer ID".
+# Usage: .github/tests/mac-sign-selftest.sh   (exit 0 = every case passed)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+script="$here/../sign-and-notarize-mac.sh"
+root="$(mktemp -d)"
+trap 'rm -rf "$root"' EXIT
+fails=0
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; fails=$((fails + 1)); }
+
+# Stubs: each logs its arguments to $STUB_LOG; behaviour is set by FAKE_* variables.
+stubs="$root/stubs"
+mkdir -p "$stubs"
+cat > "$stubs/security" << 'EOF'
+#!/usr/bin/env bash
+echo "security $*" >> "$STUB_LOG"
+if [ "$1" = find-identity ]; then
+  printf '  1) 0123456789ABCDEF0123456789ABCDEF01234567 "%s"\n     1 valid identities found\n' "$FAKE_IDENTITY"
+fi
+EOF
+cat > "$stubs/codesign" << 'EOF'
+#!/usr/bin/env bash
+echo "codesign $*" >> "$STUB_LOG"
+case " $* " in *" -dvv "*) echo "Authority=$FAKE_IDENTITY" >&2 ;; esac
+EOF
+cat > "$stubs/xcrun" << 'EOF'
+#!/usr/bin/env bash
+echo "xcrun $*" >> "$STUB_LOG"
+if [ "$1 $2" = "notarytool submit" ]; then printf 'id=4f0c\nstatus=%s\n' "$FAKE_NOTARY"; fi
+EOF
+cat > "$stubs/plutil" << 'EOF'
+#!/usr/bin/env bash
+# plutil -extract <key> raw -o - <file>
+grep "^$2=" "$6" | cut -d= -f2
+EOF
+cat > "$stubs/spctl" << 'EOF'
+#!/usr/bin/env bash
+echo "spctl $*" >> "$STUB_LOG"
+echo "accepted" >&2
+echo "source=$FAKE_SPCTL" >&2
+EOF
+cat > "$stubs/hdiutil" << 'EOF'
+#!/usr/bin/env bash
+echo "hdiutil $*" >> "$STUB_LOG"
+case "$1" in
+  create) : > "${!#}" ;;
+  attach) for ((i = 1; i <= $#; i++)); do
+      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}/TakeoffPal.app"; fi
+    done ;;
+esac
+exit 0
+EOF
+chmod +x "$stubs"/*
+
+# A small app with real Mach-O headers (so `file` reports Mach-O) and one non-Mach-O file.
+macho() {  # macho <path> <filetype: 2 executable, 6 dylib>
+  mkdir -p "$(dirname "$1")"
+  # shellcheck disable=SC2059  # the file type byte is spliced into the format on purpose
+  printf '\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00'"$(printf '\\x%02x' "$2")"'\x00\x00\x00' > "$1"
+  head -c 16 /dev/zero >> "$1"
+}
+make_app() {
+  local folder=$1 app="$1/TakeoffPal.app/Contents"
+  rm -rf "$folder"
+  mkdir -p "$app/MacOS"
+  # shellcheck disable=SC2016  # the launcher text is written literally
+  printf '#!/bin/sh\nexec "$(dirname "$0")/AppRun"\n' > "$app/MacOS/TakeoffPal"
+  macho "$app/Resources/bundle/runtime/bin/python3" 2
+  macho "$app/Resources/bundle/runtime/lib/python3.12/lib-dynload/_ssl.so" 6
+  macho "$app/Resources/bundle/reader/codex/bin/codex" 2
+  macho "$app/Resources/bundle/reader/codex/lib/helper.dylib" 6
+  echo 'not code' > "$app/Resources/bundle/library.txt"
+}
+
+SECRETS=(APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_P12_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER)
+run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code, $out, $log
+  local name=$1 which=$2; shift 2
+  local case_dir="$root/$name"
+  mkdir -p "$case_dir/tmp"
+  make_app "$case_dir/disk"
+  export STUB_LOG="$case_dir/calls.log"
+  : > "$STUB_LOG"
+  local -a envs=(PATH="$stubs:$PATH" RUNNER_TEMP="$case_dir/tmp" STUB_LOG="$STUB_LOG"
+    FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" FAKE_NOTARY=Accepted
+    FAKE_SPCTL="Notarized Developer ID")
+  case $which in
+    all) envs+=(APPLE_DEVELOPER_ID_P12="$(printf 'p12-secret-bytes' | base64)" APPLE_DEVELOPER_ID_P12_PASSWORD=pw-secret-value
+      APPLE_TEAM_ID=TEAM123456 APPLE_API_KEY="-----BEGIN PRIVATE KEY-----key-secret-value" APPLE_API_KEY_ID=KEYID12345
+      APPLE_API_ISSUER=issuer-secret-value) ;;
+    some) envs+=(APPLE_DEVELOPER_ID_P12="$(printf 'p12-secret-bytes' | base64)" APPLE_TEAM_ID=TEAM123456) ;;
+  esac
+  envs+=("$@")
+  code=0
+  local -a unset=(-u APPLE_SIGNER_NAME)
+  for name in "${SECRETS[@]}"; do unset+=(-u "$name"); done
+  out="$(env "${unset[@]}" "${envs[@]}" \
+    bash "${SCRIPT_UNDER_TEST:-$script}" "$case_dir/disk" "$case_dir/out.dmg" 2>&1)" || code=$?
+  log="$(cat "$STUB_LOG")"
+  dmg_made=0
+  if [ -e "$case_dir/out.dmg" ]; then dmg_made=1; fi
+}
+line() { grep -n -F -- "$1" <<< "$log" | head -1 | cut -d: -f1; }
+line_end() { awk -v s="$1" 'length($0) >= length(s) && substr($0, length($0) - length(s) + 1) == s {print NR; exit}' <<< "$log"; }
+
+# 1. No secrets: unsigned DMG, exit 0, nothing signed.
+run none none
+if [ "$code" = 0 ] && [ "$dmg_made" = 1 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'unsigned' <<< "$out"; then
+  pass "no secrets: unsigned DMG, exit 0, no codesign"
+else fail "no secrets (code=$code dmg=$dmg_made)"; fi
+
+# 2. Some secrets: refuse.
+run some some
+if [ "$code" != 0 ] && [ "$dmg_made" = 0 ] && grep -q 'Set all six or none' <<< "$out"; then
+  pass "partial secrets: exit $code, no DMG"
+else fail "partial secrets (code=$code dmg=$dmg_made)"; fi
+
+# 3. All secrets: full sequence.
+run all all
+ok=1
+[ "$code" = 0 ] || { echo "  exit $code"; echo "$out" | tail -5; ok=0; }
+grep -q 'Signed, notarized and stapled' <<< "$out" || ok=0
+# Nothing secret reaches the job log ($out). The .p12 and the .p8 also never appear in any command line ($log); the
+# .p12 password and the key and issuer IDs are command-line arguments of Apple's own tools on the runner.
+for secret in p12-secret pw-secret-value key-secret-value issuer-secret-value KEYID12345; do
+  grep -q -- "$secret" <<< "$out" && { echo "  $secret appears in the job log"; ok=0; }
+done
+for secret in p12-secret key-secret-value; do
+  grep -q -- "$secret" <<< "$log" && { echo "  $secret appears in a command line"; ok=0; }
+done
+reader_ent="$(grep -F 'reader/codex/bin/codex' <<< "$log" | grep -c -- '--entitlements' || true)"
+python_ent="$(grep -F 'runtime/bin/python3' <<< "$log" | grep -c -- '--entitlements' || true)"
+[ "$reader_ent" = 1 ] && [ "$python_ent" = 0 ] || { echo "  entitlements: reader=$reader_ent python=$python_ent"; ok=0; }
+grep -q 'library.txt' <<< "$log" && { echo "  a non-Mach-O file was signed"; ok=0; }
+grep -q 'MacOS/TakeoffPal$' <<< "$(grep '^codesign --force' <<< "$log")" && { echo "  the shell launcher was signed as Mach-O"; ok=0; }
+deep="$(line 'lib-dynload/_ssl.so')" shallow="$(line 'runtime/bin/python3')" appl="$(line_end "--sign 0123456789ABCDEF0123456789ABCDEF01234567 $root/all/disk/TakeoffPal.app")"
+create="$(line 'hdiutil create')" dmgsign="$(line_end "codesign --force --timestamp --sign 0123456789ABCDEF0123456789ABCDEF01234567 $root/all/out.dmg")"
+submit="$(line 'notarytool submit')" staple="$(line 'stapler staple')" validate="$(line 'stapler validate')"
+gate="$(line 'spctl -a -vvv -t open')" exec_gate="$(line 'spctl -a -vvv -t exec')"
+order="$deep $shallow $appl $create $dmgsign $submit $staple $validate $gate $exec_gate"
+sorted="$(tr ' ' '\n' <<< "$order" | sort -n | tr '\n' ' ' | sed 's/ $//')"
+if [ "$(wc -w <<< "$order" | tr -d " ")" != 10 ] || [ "$order" != "$sorted" ]; then echo "  order: $order"; ok=0; fi
+if [ "$ok" = 1 ]; then
+  pass "all secrets: signed deepest first, app, DMG, notarized, stapled, verified; no secret in the log"
+else fail "all secrets"; fi
+
+# 4. A certificate in another name (for example a personal one): refuse before signing anything.
+run personal all FAKE_IDENTITY="Developer ID Application: Some Person (TEAM123456)"
+if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'TakeoffPal LLC (TEAM123456)' <<< "$out"; then
+  pass "certificate not in the LLC's name: refused, nothing signed"
+else fail "personal certificate (code=$code)"; fi
+
+# 5. The notary service rejects: fail, fetch the log, never staple.
+run invalid all FAKE_NOTARY=Invalid
+if [ "$code" != 0 ] && grep -q 'notarytool log' <<< "$log" && ! grep -q 'stapler staple' <<< "$log"; then
+  pass "notary Invalid: fails, fetches the notary log, no staple"
+else fail "notary Invalid (code=$code)"; fi
+
+# 6. Gatekeeper accepts it only as signed, not notarized: fail.
+run gatekeeper all FAKE_SPCTL="Developer ID"
+if [ "$code" != 0 ] && grep -q 'Gatekeeper rejects' <<< "$out"; then
+  pass "Gatekeeper without Notarized Developer ID: fails"
+else fail "Gatekeeper not notarized (code=$code)"; fi
+
+# 7. The expected legal name comes from signing-policy.json; APPLE_SIGNER_NAME overrides it (here, as D&B might list it).
+run rename all FAKE_IDENTITY="Developer ID Application: TAKEOFFPAL LLC (TEAM123456)" APPLE_SIGNER_NAME="TAKEOFFPAL LLC"
+if [ "$code" = 0 ]; then pass "APPLE_SIGNER_NAME matches the exact name on the certificate"; else fail "signer rename (code=$code)"; fi
+
+echo
+# 8. signing-policy.json pins the Apple team: secrets for another team are refused before anything is signed.
+pinned="$root/pinned"
+mkdir -p "$pinned"
+cp "$here/../sign-and-notarize-mac.sh" "$here/../mac-reader-entitlements.plist" "$pinned/"
+python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["apple_team_id"] = "OTHER12345"; json.dump(p, open(sys.argv[2], "w"))' \
+  "$here/../signing-policy.json" "$pinned/signing-policy.json"
+SCRIPT_UNDER_TEST="$pinned/sign-and-notarize-mac.sh" run otherteam all
+if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'not the team pinned' <<< "$out"; then
+  pass "secrets for a team other than the pinned one: refused, nothing signed"
+else fail "pinned team (code=$code)"; fi
+python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["apple_team_id"] = "TEAM123456"; json.dump(p, open(sys.argv[2], "w"))' \
+  "$here/../signing-policy.json" "$pinned/signing-policy.json"
+SCRIPT_UNDER_TEST="$pinned/sign-and-notarize-mac.sh" run sameteam all
+if [ "$code" = 0 ]; then pass "secrets for the pinned team: signed"; else fail "pinned team match (code=$code)"; fi
+
+if [ "$fails" != 0 ]; then echo "mac-sign-selftest: $fails failed"; exit 1; fi
+echo "mac-sign-selftest: all cases passed"

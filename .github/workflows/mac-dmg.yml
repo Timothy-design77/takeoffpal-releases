@@ -1,52 +1,85 @@
 name: Mac DMG
 # Wraps the Mac app a draft release holds (TakeoffPal-Mac-arm64.zip, built on the box) as TakeoffPal-Mac-arm64.dmg on a
 # free macOS runner, attaches it to the same draft, and removes the zip. ship.yml then checks the DMG with the others.
-# When the Apple repository secrets are all set, the app and DMG are signed with Developer ID, notarized, and stapled.
-# When any of those secrets is missing, this produces the same unsigned DMG as before and the job still succeeds.
+# With the six APPLE_* secrets set, .github/sign-and-notarize-mac.sh signs the app with TakeoffPal LLC's Developer ID and
+# signs, notarizes and staples the DMG; with none of them the DMG is unsigned, as before; with only some, the job fails.
+# Only the reviewed build: the zip must match the approved SHA-256 given at dispatch, and the draft must not hold
+# latest.json yet (the note is written from the final DMG afterwards). Runs in the `signing` environment (main only; Tim
+# approves each run) and shares the release-assets lock with windows-sign and ship. Restart after a failure: nothing on
+# the draft changes until the final upload; after an upload, re-upload the zip and its .sha256 first.
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Draft release holding TakeoffPal-Mac-arm64.zip and its .sha256
         required: true
+      zip_sha256:
+        description: SHA-256 of the reviewed TakeoffPal-Mac-arm64.zip
+        required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-assets
+  cancel-in-progress: false
+
 jobs:
   dmg:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60  # Notarization usually takes minutes, sometimes much longer.
+    environment: signing
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
-      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
-      APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Wrap the app as a DMG and attach it to the draft
+      - name: Preflight - the approved zip and no update note yet, then unpack
+        env:
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
         run: |
-          set -eu
+          set -euo pipefail
           test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | join(" ")')"
+          case " $assets " in
+            *" latest.json "*|*" latest.json.sig "*)
+              echo "::error::The draft already holds latest.json; make the DMG first, then write the note from it."
+              exit 1 ;;
+          esac
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'TakeoffPal-Mac-arm64.zip*' -D "$RUNNER_TEMP/in"
           (cd "$RUNNER_TEMP/in" && shasum -a 256 -c TakeoffPal-Mac-arm64.zip.sha256)
+          actual="$(shasum -a 256 "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.zip" | cut -d' ' -f1)"
+          want="$(printf '%s' "$ZIP_SHA256" | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')"
+          [ "$actual" = "$want" ] || { echo "::error::TakeoffPal-Mac-arm64.zip is not the approved build"; exit 1; }
           mkdir "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
           ditto -x -k "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.zip" "$RUNNER_TEMP/disk"
-          ln -s /Applications "$RUNNER_TEMP/disk/Applications"
-          if [ -n "${APPLE_DEVELOPER_ID_P12:-}" ] && [ -n "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
-            sh .github/sign-and-notarize-mac.sh app "$RUNNER_TEMP/disk/TakeoffPal.app"
-          else
-            echo "Apple secrets absent; attaching an unsigned DMG (same as today)."
-          fi
-          hdiutil create -volname TakeoffPal -srcfolder "$RUNNER_TEMP/disk" -ov -format UDZO "$RUNNER_TEMP/out/TakeoffPal-Mac-arm64.dmg"
-          if [ -n "${APPLE_DEVELOPER_ID_P12:-}" ] && [ -n "${APPLE_DEVELOPER_ID_P12_PASSWORD:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
-            sh .github/sign-and-notarize-mac.sh dmg "$RUNNER_TEMP/out/TakeoffPal-Mac-arm64.dmg"
-          fi
+      - name: Make the DMG (signed, notarized and stapled when the Apple secrets are set)
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: .github/sign-and-notarize-mac.sh "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out/TakeoffPal-Mac-arm64.dmg"
+      - name: Delete the signing keychain and Apple key files
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/apple/signing.keychain-db" 2> /dev/null || true
+          rm -rf "$RUNNER_TEMP/apple"
+      - name: Attach the DMG to the draft and remove the zip
+        run: |
+          set -euo pipefail
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | join(" ")')"
+          case " $assets " in
+            *" TakeoffPal-Mac-arm64.zip "*) ;;
+            *) echo "::error::the draft changed while the DMG was being made"; exit 1 ;;
+          esac
+          case " $assets " in
+            *" latest.json "*|*" latest.json.sig "*) echo "::error::a note appeared on the draft meanwhile"; exit 1 ;;
+          esac
           cd "$RUNNER_TEMP/out" && shasum -a 256 TakeoffPal-Mac-arm64.dmg > TakeoffPal-Mac-arm64.dmg.sha256
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256
           gh release delete-asset "$TAG" TakeoffPal-Mac-arm64.zip -R "$GITHUB_REPOSITORY" -y
