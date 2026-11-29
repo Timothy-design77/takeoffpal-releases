@@ -29,6 +29,7 @@ REQUIRED = (
     'AZURE_ARTIFACT_SIGNING_ACCOUNT', 'AZURE_ARTIFACT_SIGNING_PROFILE',
     'AZURE_ARTIFACT_SIGNING_ENDPOINT',
 )
+ESIGNER = ('ES_USERNAME', 'ES_PASSWORD', 'ES_CREDENTIAL_ID', 'ES_TOTP_SECRET')
 PWSH = os.environ.get('T370_PWSH') or shutil.which('pwsh')
 MAKENSIS = os.environ.get('T370_MAKENSIS') or shutil.which('makensis')
 
@@ -42,9 +43,12 @@ class ReviewFixtures(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='t370-review-')
         self.root = Path(self.temp.name)
         self.env = os.environ.copy()
-        for key in REQUIRED:
+        for key in REQUIRED + ESIGNER:
             self.env.pop(key, None)
             self.env.pop('HAS_' + key, None)
+        for key in ('SIGN_PROVIDER', 'CODESIGNTOOL_DIR', 'CODESIGNTOOL_JAVA'):
+            self.env.pop(key, None)
+        self.env['GITHUB_ENV'] = str(self.root / 'github-env')
         for key in ('EXPECTED_THUMBPRINTS', 'T370_STATUS', 'T370_VERIFY_EXIT'):
             self.env.pop(key, None)
         self.env['GITHUB_WORKSPACE'] = str(REPO)
@@ -102,14 +106,22 @@ class ReviewFixtures(unittest.TestCase):
         self.cli('ready', expected=2)
         self.env['HAS_' + REQUIRED[0]] = 'true'
         partial = self.cli('ready', expected=1)
-        self.assertIn('Set all six or none', partial.stderr)
+        self.assertIn('Set all 6 or none', partial.stderr)
         self.env['HAS_' + REQUIRED[0]] = 'false'
         self.cli('ready', expected=2)
         # A secret value in the environment is not a presence flag: only HAS_<NAME>=true counts.
         self.env.update({name: 'fixture-present' for name in REQUIRED})
         self.cli('ready', expected=2)
         self.configured()
-        self.cli('ready')
+        self.assertTrue(self.cli('ready').stdout.strip().endswith('provider=azure'))
+        for key in REQUIRED:
+            self.env.pop('HAS_' + key)
+        self.env['HAS_ES_USERNAME'] = 'true'
+        self.assertIn('Set all 4 or none', self.cli('ready', expected=1).stderr)
+        self.env.update({'HAS_' + name: 'true' for name in ESIGNER})
+        self.assertTrue(self.cli('ready').stdout.strip().endswith('provider=esigner'))
+        self.configured()
+        self.assertIn('Both Azure and eSigner', self.cli('ready', expected=1).stderr)
 
     def test_ship_binds_one_candidate(self):
         jobs = SHIP['jobs']
@@ -226,16 +238,39 @@ class ReviewFixtures(unittest.TestCase):
         self.cli('unknown-command', expected=1)
 
     def test_signing_ready_step_is_inert_and_all_writes_are_gated(self):
-        body = step(SIGN, 'sign', 'Skip signing when Azure values are absent')['run']
+        body = step(SIGN, 'sign', 'Skip signing when no signer is set up')['run']
         self.run_child('windows-sign ready absent', ['bash', '-e', '-c', body])
         self.assertEqual((self.root / 'output').read_text(), 'sign=false\n')
         self.configured()
         self.run_child('windows-sign ready configured', ['bash', '-e', '-c', body])
-        self.assertTrue((self.root / 'output').read_text().endswith('sign=true\n'))
+        self.assertTrue((self.root / 'output').read_text().endswith('sign=true\nprovider=azure\n'))
+        self.assertEqual((self.root / 'github-env').read_text(), 'SIGN_PROVIDER=azure\n')
+        for key in REQUIRED:
+            self.env.pop('HAS_' + key)
+        self.env.update({'HAS_' + name: 'true' for name in ESIGNER})
+        (self.root / 'output').unlink()
+        self.run_child('windows-sign ready eSigner', ['bash', '-e', '-c', body])
+        self.assertEqual((self.root / 'output').read_text(), 'sign=true\nprovider=esigner\n')
+        self.env['HAS_ES_TOTP_SECRET'] = 'false'
+        self.run_child('windows-sign ready partial eSigner', ['bash', '-e', '-c', body], 1)
         steps = SIGN['jobs']['sign']['steps']
         ready_index = next(i for i, s in enumerate(steps) if s.get('id') == 'ready')
-        self.assertTrue(all(s.get('if') == "steps.ready.outputs.sign == 'true'"
-                            for s in steps[ready_index + 1:]))
+        gates = {"steps.ready.outputs.sign == 'true'", "steps.ready.outputs.provider == 'azure'",
+                 "steps.ready.outputs.provider == 'esigner'"}
+        self.assertTrue(all(s.get('if') in gates for s in steps[ready_index + 1:]),
+                        [s.get('name') for s in steps[ready_index + 1:] if s.get('if') not in gates])
+        azure_actions = [s['name'] for s in steps if s.get('uses', '').startswith('azure/')]
+        self.assertTrue(azure_actions)
+        self.assertTrue(all(step(SIGN, 'sign', n)['if'] == "steps.ready.outputs.provider == 'azure'"
+                            for n in azure_actions))
+        # The eSigner secrets reach only the two steps that sign (the NSIS hook and Setup.exe), and the hook step
+        # gets them only when eSigner is the chosen signer.
+        using = [s['name'] for s in steps if 'secrets.ES_' in json.dumps(s.get('env', {}))]
+        self.assertEqual(using, ['Skip signing when no signer is set up', 'Rebuild the installer and sign the uninstaller',
+                                 'Sign Setup.exe (eSigner)'])
+        self.assertTrue(all("!= ''" in v for k, v in steps[ready_index]['env'].items()))
+        hook_env = step(SIGN, 'sign', 'Rebuild the installer and sign the uninstaller')['env']
+        self.assertTrue(all("provider == 'esigner'" in hook_env[name] for name in ESIGNER))
         # Credentials reach only the steps that use them: no job-level env holds a secret or variable value, the
         # ready step sees presence flags only, and nothing before the credentialed steps references a secret.
         job = SIGN['jobs']['sign']
@@ -244,6 +279,7 @@ class ReviewFixtures(unittest.TestCase):
         ready_env = steps[ready_index]['env']
         self.assertTrue(all(k.startswith('HAS_') and "!= ''" in v for k, v in ready_env.items()), ready_env)
         login = next(i for i, s in enumerate(steps) if s.get('name') == 'Azure login')
+        self.assertLess(next(i for i, s in enumerate(steps) if s.get('name', '').startswith('Install CodeSignTool')), login)
         for s in steps[:login]:
             if s.get('id') == 'ready':
                 continue
@@ -510,6 +546,74 @@ function Invoke-ArtifactSigning {
             "[pscustomobject]@{ NotBefore=[datetime]'2001-02-03T04:05:06' }", '$null')
         self.ps(no_stamp + f'& "{helper}" "{uninstaller}"\n',
                 'actual uninstaller hook rejects missing timestamp after signing', 1)
+
+
+    def fake_java(self, exit_code=0, text='Code signed successfully: fixture'):
+        java = self.root / 'java'
+        # A CodeSignTool stand-in that echoes the credentials it was given, whole and in fragments, as a vendor tool
+        # might in an error: none of it may reach the job log.
+        java.write_text(f"""#!/bin/sh
+printf '%s\\n' "$@" > "$T370_JAVA_ARGS"
+pwd > "$T370_JAVA_CWD"
+echo "user=$ES_USERNAME pw=$ES_PASSWORD totp=$ES_TOTP_SECRET cred=$ES_CREDENTIAL_ID"
+echo "pw-fragment=$(printf '%s' "$ES_PASSWORD" | cut -c3-12) totp-reversed=$(printf '%s' "$ES_TOTP_SECRET" | rev)"
+echo '{text}'
+exit {exit_code}
+""")
+        java.chmod(0o755)
+        tool = self.root / 'cst'
+        (tool / 'jar').mkdir(parents=True, exist_ok=True)
+        self.env.update({'ES_USERNAME': 'fixture-user-42', 'ES_PASSWORD': 'fixture-password-9876543210',
+                         'ES_CREDENTIAL_ID': 'fixture-credential-0001', 'ES_TOTP_SECRET': 'FIXTURETOTPSEEDABCDEFG'})
+        self.env.update({'CODESIGNTOOL_DIR': str(tool), 'CODESIGNTOOL_JAVA': str(java),
+                         'T370_JAVA_ARGS': str(self.root / 'java-args'), 'T370_JAVA_CWD': str(self.root / 'java-cwd')})
+        return tool
+
+    def assert_no_credentials(self, result):
+        log = result.stdout + result.stderr
+        for value in ('fixture-user-42', 'fixture-password-9876543210', 'xture-pass', 'fixture-credential-0001',
+                      'FIXTURETOTPSEEDABCDEFG', 'GFEDCBAEESPTOTERUTXIF', 'TOTPSEED'):
+            self.assertNotIn(value, log)
+
+    @unittest.skipUnless(PWSH, 'set T370_PWSH to run mocked PowerShell control flow')
+    def test_esigner_signs_in_place_then_verifies_the_llc(self):
+        target = self.root / 'TakeoffPal-Setup.exe'
+        target.write_bytes(b'fixture')
+        helper = REPO / '.github/windows/esigner-sign.ps1'
+        call = self.certificate_stub() + f'& "{helper}" "{target}"\nexit $LASTEXITCODE\n'
+        tool = self.fake_java()
+        out = self.ps(call, 'eSigner signs, verifier accepts TakeoffPal LLC')
+        self.assert_no_credentials(out)
+        self.assertIn('eSigner signed TakeoffPal-Setup.exe', out.stdout)
+        args = (self.root / 'java-args').read_text().splitlines()
+        self.assertEqual(args[:3], ['-jar', str(tool / 'jar/code_sign_tool-1.3.2.jar'), 'sign'])
+        self.assertIn(f'-input_file_path={target}', args)
+        self.assertIn('-override', args)
+        self.assertEqual((self.root / 'java-cwd').read_text().strip(), str(tool))
+        self.fake_java(text='Error: invalid credentials')
+        self.assert_no_credentials(self.ps(call, 'CodeSignTool exit 0 with an error line: failure, output withheld', 1))
+        self.fake_java(text='Done')
+        self.assert_no_credentials(self.ps(call, 'CodeSignTool exit 0 without its success line: failure', 1))
+        self.fake_java(exit_code=1)
+        self.assert_no_credentials(self.ps(call, 'CodeSignTool exit 1: failure, output withheld', 1))
+        self.fake_java()
+        self.env['T370_SUBJECT'] = 'CN=Some Person, O=Some Person, C=US'
+        self.ps(call, 'signed, but not by the LLC', 1)
+        self.env['T370_SUBJECT'] = 'CN=TakeoffPal LLC, O=TakeoffPal LLC, C=US'
+        self.env.pop('ES_TOTP_SECRET')
+        self.ps(call, 'a missing eSigner value is a failure', 1)
+
+    @unittest.skipUnless(PWSH, 'set T370_PWSH to run mocked PowerShell control flow')
+    def test_uninstaller_hook_uses_esigner_when_chosen(self):
+        uninstaller = self.root / 'uninstaller.exe'
+        uninstaller.write_bytes(b'fixture')
+        self.fake_java()
+        self.env['SIGN_PROVIDER'] = 'esigner'
+        helper = REPO / '.github/windows/sign-one.ps1'
+        out = self.ps(self.certificate_stub() + f'& "{helper}" "{uninstaller}"\nexit $LASTEXITCODE\n',
+                      'uninstaller hook hands the file to eSigner')
+        self.assert_no_credentials(out)
+        self.assertIn(f'-input_file_path={uninstaller}', (self.root / 'java-args').read_text().splitlines())
 
 
 if __name__ == '__main__':

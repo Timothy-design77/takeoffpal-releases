@@ -6,8 +6,9 @@ Output always ends lines with LF, also on Windows, because Git Bash keeps a
 CR in $(...) captures (a "required\r" policy once compared as optional).
 Callers still strip CR at the shell boundary.
 Subcommands exit 0 on success. `ready` reads presence flags only
-(HAS_<NAME>=true, never the values) and exits 0 when every Azure value is
-set, 2 when none is (signing is skipped), and 1 when only some are.
+(HAS_<NAME>=true, never the values) and exits 0 when one signer (Azure or
+eSigner) is fully set, 2 when no signer value is (signing is skipped), and
+1 when a signer is only partly set or both are.
 """
 from __future__ import annotations
 
@@ -46,17 +47,29 @@ def present(name: str) -> bool:
     return os.environ.get("HAS_" + name, "").strip().lower() == "true"
 
 
+ESIGNER_ENV = ("ES_USERNAME", "ES_PASSWORD", "ES_CREDENTIAL_ID", "ES_TOTP_SECRET")
+SIGNERS = {"azure": REQUIRED_ENV, "esigner": ESIGNER_ENV}
+
+
 def cmd_ready(_args: list[str]) -> None:
-    """0: every Azure value is set. 2: none is set (sign nothing, as today). 1: only some are set, which is a
-    configuration error, never a reason to ship unsigned."""
-    missing = [name for name in REQUIRED_ENV if not present(name)]
-    if len(missing) == len(REQUIRED_ENV):
-        print("Azure signing values absent; leaving the unsigned installer in place.")
+    """0 and a last line `provider=azure|esigner`: one signer has every value set. 2: no signer value is set (sign
+    nothing, as today). 1: a signer is only partly set, or both are: a configuration error, never a reason to ship
+    unsigned. Reads presence flags only and prints only names."""
+    complete = []
+    for provider, names in SIGNERS.items():
+        missing = [name for name in names if not present(name)]
+        if not missing:
+            complete.append(provider)
+        elif len(missing) != len(names):
+            die(f"Some {provider} signing values are set but these are not: " + ", ".join(missing)
+                + f". Set all {len(names)} or none.")
+    if not complete:
+        print("No signing values are set; leaving the unsigned installer in place.")
         raise SystemExit(2)
-    if missing:
-        die("Some Azure signing values are set but these are not: " + ", ".join(missing)
-            + ". Set all six or none.")
-    print("Azure signing values are present.")
+    if len(complete) > 1:
+        die("Both Azure and eSigner signing values are set; remove one signer's values.")
+    print(f"{complete[0]} signing values are present.")
+    print(f"provider={complete[0]}")
 
 
 POLICY = Path(__file__).resolve().parent / "signing-policy.json"
