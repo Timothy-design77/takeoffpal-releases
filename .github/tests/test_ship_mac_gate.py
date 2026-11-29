@@ -2,10 +2,11 @@
 
   uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
 
-Proves: an unsigned DMG passes only under "optional" with no mac entry in the note; "required" refuses it even with no
-secret anywhere; any signed DMG must carry exactly "Developer ID Application: <signer> (<pinned team>)" on the DMG and
+Proves: an unsigned DMG passes only under "optional" with an unsigned_exceptions entry for this exact tag and file (the
+gate never reads the note); "required" refuses it even with no secret anywhere; any signed DMG must carry exactly "Developer ID Application: <signer> (<pinned team>)" on the DMG and
 on the app inside it, be stapled, and be notarized for both the DMG and the app; a missing pinned team is refused.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -18,7 +19,7 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
-GATE = "When the policy requires it, the note names mac, or the DMG carries any signature, it must be the LLC's"
+GATE = "When the policy requires it or the DMG carries any signature, it must be the LLC's, notarized and stapled"
 BODY = next(s for s in yaml.safe_load((REPO / '.github/workflows/ship.yml').read_text())['jobs']['check']['steps']
             if s.get('name') == GATE)['run']
 GOOD = 'Developer ID Application: TakeoffPal LLC (TEAM123456)'
@@ -73,32 +74,41 @@ class ShipMacGate(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def gate(self, label, expected, rule='optional', team='TEAM123456', mac_in_note=False, **fake):
+    def gate(self, label, expected, rule='optional', team='TEAM123456', exception=None, **fake):
         checkout = self.root / 'checkout'
         shutil.rmtree(checkout, ignore_errors=True)
         (checkout / '.github').mkdir(parents=True)
+        shutil.copy(REPO / '.github/windows-sign-tools.py', checkout / '.github/')
         policy = json.loads((REPO / '.github/signing-policy.json').read_text())
-        policy.update(mac=rule, apple_team_id=team)
+        approved = hashlib.sha256(b'dmg').hexdigest()
+        exceptions = {None: [], 'exact': [{'tag': 'v5.2.0-9212fa1f', 'TakeoffPal-Mac-arm64.dmg': approved}],
+                      'other tag': [{'tag': 'v5.2.0-b8d77e98', 'TakeoffPal-Mac-arm64.dmg': approved}],
+                      'other bytes': [{'tag': 'v5.2.0-9212fa1f', 'TakeoffPal-Mac-arm64.dmg': 'f' * 64}]}[exception]
+        policy.update(mac=rule, apple_team_id=team, unsigned_exceptions=exceptions)
         (checkout / '.github/signing-policy.json').write_text(json.dumps(policy))
-        note = {'sequence': 5, 'windows': {}}
-        if mac_in_note:
-            note['mac'] = {}
-        (self.root / 'note.json').write_text(json.dumps(note))
+        (self.root / 'note.json').write_text(json.dumps({'sequence': 5, 'windows': {}, 'mac': {}}))
         env = {**self.env, **{f'FAKE_{k.upper()}': v for k, v in fake.items()}}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=checkout, env=env,
                                 capture_output=True, text=True)
         print(f'  {label}: exit {result.returncode}', flush=True)
         self.assertEqual(result.returncode == 0, expected == 0, result.stdout + result.stderr)
+        flag = self.root / 'verified/TakeoffPal-Mac-arm64.dmg.signed'
+        self.recorded = flag.read_text().strip() if flag.exists() else None
+        flag.unlink(missing_ok=True)
         return result.stdout + result.stderr
 
     def test_unsigned(self):
-        self.gate('optional, unsigned, no mac entry: allowed', 0)
-        self.gate('required, unsigned (no secrets anywhere): refused', 1, rule='required')
-        self.gate('optional, unsigned, but the note offers it: refused', 1, mac_in_note=True)
+        self.gate("optional, unsigned, Tim's exact exception: allowed", 0, exception='exact')
+        self.assertEqual(self.recorded, '0')
+        self.gate('optional, unsigned, no exception: refused', 1)
+        self.gate('exception for another tag: refused', 1, exception='other tag')
+        self.gate('exception for other bytes: refused', 1, exception='other bytes')
+        self.gate('required, unsigned, even with an exception: refused', 1, rule='required', exception='exact')
 
     def test_signed_must_be_exactly_the_llc_and_notarized(self):
         ok = dict(auth_dmg=GOOD, auth_app=GOOD)
         self.gate('required, LLC on DMG and app, notarized, stapled: allowed', 0, rule='required', **ok)
+        self.assertEqual(self.recorded, '1')
         self.gate('optional but signed: still checked and allowed', 0, **ok)
         self.gate('DMG signed by someone else: refused', 1, rule='required', auth_dmg='Developer ID Application: '
                   'Some Person (TEAM123456)', auth_app=GOOD)

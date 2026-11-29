@@ -147,6 +147,11 @@ class ReviewFixtures(unittest.TestCase):
             self.policy_cli(self.checkout_with_policy(bad, [pin]), 'windows', expected=1)
         for pins in (['a' * 40], ['A' * 39], 'A' * 40):
             self.policy_cli(self.checkout_with_policy('optional', pins), 'windows', expected=1)
+        copy = self.checkout_with_policy('optional')
+        policy = copy / '.github/signing-policy.json'
+        for mac, team, ok in (('required', '', 1), ('required', 'TEAM123456', 0), ('optional', 'team12', 1)):
+            policy.write_text(json.dumps({**json.loads(policy.read_text()), 'mac': mac, 'apple_team_id': team}))
+            self.policy_cli(copy, 'mac', expected=ok)
         for signer in ('', ' TakeoffPal LLC', 'TakeoffPal LLC\r'):
             self.policy_cli(self.checkout_with_policy('optional', signer=signer), 'signer', expected=1)
 

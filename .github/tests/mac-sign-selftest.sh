@@ -28,6 +28,13 @@ cat > "$stubs/codesign" << 'EOF'
 #!/usr/bin/env bash
 echo "codesign $*" >> "$STUB_LOG"
 case " $* " in *" -dvv "*) echo "Authority=$FAKE_IDENTITY" >&2 ;; esac
+# Signing rewrites the file, as real codesign does (an embedded signature); bundles and the DMG are left alone here.
+if [ "$1" = --force ]; then
+  target="${!#}"
+  [ -f "$target" ] && case "$target" in *.dmg) ;; *) printf 'SIGNATURE' >> "$target" ;; esac
+  [ -n "${FAKE_ALSO_CHANGE:-}" ] && printf 'x' >> "$FAKE_ALSO_CHANGE"
+fi
+exit 0
 EOF
 cat > "$stubs/xcrun" << 'EOF'
 #!/usr/bin/env bash
@@ -51,7 +58,7 @@ echo "hdiutil $*" >> "$STUB_LOG"
 case "$1" in
   create) : > "${!#}" ;;
   attach) for ((i = 1; i <= $#; i++)); do
-      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}/TakeoffPal.app"; fi
+      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}"; cp -R "$FAKE_APP_SRC" "${!j}/"; fi
     done ;;
 esac
 exit 0
@@ -76,6 +83,14 @@ make_app() {
   macho "$app/Resources/bundle/reader/codex/bin/codex" 2
   macho "$app/Resources/bundle/reader/codex/lib/helper.dylib" 6
   echo 'not code' > "$app/Resources/bundle/library.txt"
+  python3 - "$app/Resources/bundle" << 'PY'
+import hashlib, json, sys
+from pathlib import Path
+b = Path(sys.argv[1])
+files = {p.relative_to(b).as_posix(): {'bytes': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+         for p in sorted(b.rglob('*')) if p.is_file()}
+(b / 'build-manifest.json').write_text(json.dumps({'source_commit': '9212fa1f' + '0' * 32, 'files': files}))
+PY
 }
 
 SECRETS=(APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_P12_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER)
@@ -87,6 +102,7 @@ run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code,
   export STUB_LOG="$case_dir/calls.log"
   : > "$STUB_LOG"
   local -a envs=(PATH="$stubs:$PATH" RUNNER_TEMP="$case_dir/tmp" STUB_LOG="$STUB_LOG"
+    FAKE_APP_SRC="$case_dir/disk/TakeoffPal.app"
     FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" FAKE_NOTARY=Accepted
     FAKE_SPCTL="Notarized Developer ID")
   case $which in
@@ -172,10 +188,37 @@ run rename all FAKE_IDENTITY="Developer ID Application: TAKEOFFPAL LLC (TEAM1234
 if [ "$code" = 0 ]; then pass "APPLE_SIGNER_NAME matches the exact name on the certificate"; else fail "signer rename (code=$code)"; fi
 
 echo
+# 9. The bundle's build-manifest.json follows signing: refreshed for exactly the signed files before sealing, and the
+#    app mounted from the final DMG matches it (what Estimator's release gate checks).
+run manifest all
+bundle="$root/manifest/disk/TakeoffPal.app/Contents/Resources/bundle"
+if [ "$code" = 0 ] && python3 "$here/../mac-manifest.py" check "$bundle" > /dev/null && grep -q 'refreshed 4 signed files' <<< "$out" \
+    && grep -qa 'SIGNATURE' "$bundle/runtime/bin/python3"; then
+  pass "build-manifest.json refreshed for the 4 signed files; the final app matches it"
+else fail "manifest refresh (code=$code)"; fi
+# 10. A pristine bundle that differs from its manifest is refused before anything is signed.
+make_app "$root/tampered2/disk"
+printf 'x' >> "$root/tampered2/disk/TakeoffPal.app/Contents/Resources/bundle/library.txt"
+mkdir -p "$root/tampered2/tmp"
+code=0
+out="$(env PATH="$stubs:$PATH" RUNNER_TEMP="$root/tampered2/tmp" STUB_LOG="$root/tampered2.log" \
+  FAKE_APP_SRC="$root/tampered2/disk/TakeoffPal.app" FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" \
+  FAKE_NOTARY=Accepted FAKE_SPCTL="Notarized Developer ID" APPLE_DEVELOPER_ID_P12="$(printf p12 | base64)" \
+  APPLE_DEVELOPER_ID_P12_PASSWORD=pw APPLE_TEAM_ID=TEAM123456 APPLE_API_KEY=k APPLE_API_KEY_ID=KEYID12345 APPLE_API_ISSUER=i \
+  bash "$script" "$root/tampered2/disk" "$root/tampered2/out.dmg" 2>&1)" || code=$?
+if [ "$code" != 0 ] && grep -q 'pristine bundle differs' <<< "$out" && ! grep -q '^codesign --force' "$root/tampered2.log" 2> /dev/null; then
+  pass "pristine bundle not matching its manifest: refused before signing"
+else fail "pristine mismatch (code=$code)"; fi
+# 11. Signing that changes anything besides the signed Mach-O files is refused before the app is sealed.
+run sidechange all FAKE_ALSO_CHANGE="$root/sidechange/disk/TakeoffPal.app/Contents/Resources/bundle/library.txt"
+if [ "$code" != 0 ] && grep -q 'should not have changed' <<< "$out"; then
+  pass "an unexpected file change during signing: refused"
+else fail "unexpected change (code=$code)"; fi
+
 # 8. signing-policy.json pins the Apple team: secrets for another team are refused before anything is signed.
 pinned="$root/pinned"
 mkdir -p "$pinned"
-cp "$here/../sign-and-notarize-mac.sh" "$here/../mac-reader-entitlements.plist" "$pinned/"
+cp "$here/../sign-and-notarize-mac.sh" "$here/../mac-reader-entitlements.plist" "$here/../mac-manifest.py" "$pinned/"
 python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["apple_team_id"] = "OTHER12345"; json.dump(p, open(sys.argv[2], "w"))' \
   "$here/../signing-policy.json" "$pinned/signing-policy.json"
 SCRIPT_UNDER_TEST="$pinned/sign-and-notarize-mac.sh" run otherteam all

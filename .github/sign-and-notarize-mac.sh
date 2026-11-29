@@ -67,15 +67,23 @@ echo "Signing as $want"
 # executables get entitlements: codex and codex-code-mode-host embed V8, which needs allow-jit and
 # allow-unsigned-executable-memory (OpenAI signs them with exactly these two). Python needs none: its libffi uses
 # trampoline tables, not writable code. Library validation stays on, since every library is signed here by this team.
+# codesign rewrites each Mach-O it signs, and Estimator's release gate requires the bundle to match its
+# build-manifest.json: check the pristine bundle, record what gets signed, refresh exactly those entries, then seal.
+bundle="$app/Contents/Resources/bundle"
+python3 -I "$here/mac-manifest.py" check "$bundle"
+: > "$work/signed.txt"
 sign() { codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
 find "$app/Contents" -type f | awk -F/ '{print NF "\t" $0}' | sort -rn | cut -f2- | while IFS= read -r file; do
   kind="$(file -b "$file")"
   if [[ "$kind" == Mach-O*executable* && "$file" == "$reader"* ]]; then
     sign --entitlements "$entitlements" "$file"
+    printf '%s\n' "$file" >> "$work/signed.txt"
   elif [[ "$kind" == Mach-O* ]]; then
     sign "$file"
+    printf '%s\n' "$file" >> "$work/signed.txt"
   fi
 done
+python3 -I "$here/mac-manifest.py" refresh "$bundle" "$work/signed.txt"
 sign "$app"
 
 make_dmg
@@ -113,6 +121,7 @@ mkdir "$mount"
 hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" > /dev/null
 codesign --verify --deep --strict --verbose=2 "$mount/TakeoffPal.app"
 authority "$mount/TakeoffPal.app"
+python3 -I "$here/mac-manifest.py" check "$mount/TakeoffPal.app/Contents/Resources/bundle"  # what the release gate checks
 gatekeeper -t exec "$mount/TakeoffPal.app"
 hdiutil detach "$mount" > /dev/null
 echo "Signed, notarized and stapled: $dmg"

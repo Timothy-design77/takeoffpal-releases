@@ -110,7 +110,7 @@ jobs:
             "$INSTALLER" "$RUNNER_TEMP/candidate/candidate.json"
           mkdir -p "$RUNNER_TEMP/verified"
 
-      - name: When the policy requires it, the note names mac, or the DMG carries any signature, it must be the LLC's
+      - name: When the policy requires it or the DMG carries any signature, it must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
@@ -120,14 +120,15 @@ jobs:
           case "$rule" in required|optional) ;; *) echo "::error::signing-policy.json mac is '$rule'"; exit 1 ;; esac
           [ -n "$signer" ] || { echo "::error::signing-policy.json has no signer"; exit 1; }
           dmg="$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -D "$RUNNER_TEMP/note"
-          in_note="$(python3 -I -c 'import json, sys; print(int("mac" in json.load(open(sys.argv[1]))))' "$RUNNER_TEMP/note/latest.json")"
+          mkdir -p "$RUNNER_TEMP/verified"
           signed=0
           if codesign -dv "$dmg" > /dev/null 2>&1; then signed=1; fi
-          # The policy, the note and the file decide, not which secrets exist: an unsigned DMG ships only under the
-          # explicit "optional" exception and only when the note doesn't offer it as an update.
-          if [ "$rule" = optional ] && [ "$in_note" = 0 ] && [ "$signed" = 0 ]; then
-            echo "The DMG is unsigned; allowed while signing-policy.json says optional and latest.json has no mac entry"
+          # The policy and the file decide, never the note or which secrets exist (publish refuses a mac note entry
+          # unless this leg recorded a verified signed DMG). An unsigned DMG ships only under "optional" AND an
+          # unsigned_exceptions entry for this exact tag and file.
+          if [ "$signed" = 0 ] && [ "$rule" = optional ] && \
+              python3 -I .github/windows-sign-tools.py exception TakeoffPal-Mac-arm64.dmg "$TAG" "$dmg"; then
+            echo 0 > "$RUNNER_TEMP/verified/TakeoffPal-Mac-arm64.dmg.signed"
             exit 0
           fi
           [ -n "$team" ] || { echo "::error::signing-policy.json has no apple_team_id; record the LLC's Team ID first"; exit 1; }
@@ -152,6 +153,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$mount/TakeoffPal.app"
           authority "$mount/TakeoffPal.app"
           notarized -t exec "$mount/TakeoffPal.app"
+          echo 1 > "$RUNNER_TEMP/verified/TakeoffPal-Mac-arm64.dmg.signed"
           echo "DMG and app: $want, notarized and stapled"
       - name: When signing-policy.json requires it or Setup.exe carries any signature, it must be the LLC's
         if: runner.os == 'Windows'

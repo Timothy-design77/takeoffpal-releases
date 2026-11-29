@@ -7,6 +7,7 @@ name: Mac DMG
 # latest.json yet (the note is written from the final DMG afterwards). Runs in the `signing` environment (main only; Tim
 # approves each run) and shares the release-assets lock with windows-sign and ship. Restart after a failure: nothing on
 # the draft changes until the final upload; after an upload, re-upload the zip and its .sha256 first.
+run-name: Mac DMG ${{ inputs.tag }} zip ${{ inputs.zip_sha256 }} (workflow ${{ github.sha }})
 on:
   workflow_dispatch:
     inputs:
@@ -25,7 +26,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  candidate:
+    # Before Tim's approval gate, with no credentials: the draft holds the approved zip and no note, so the run waiting
+    # for his approval has already been checked. The signing job checks it again.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+    steps:
+      - name: The draft holds the approved zip and no update note
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | join(" ")')"
+          case " $assets " in *" latest.json "*|*" latest.json.sig "*) echo "::error::the draft already holds latest.json"; exit 1 ;; esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'TakeoffPal-Mac-arm64.zip' -D "$RUNNER_TEMP/in"
+          actual="$(sha256sum "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.zip" | cut -d' ' -f1)"
+          want="$(printf '%s' "$ZIP_SHA256" | tr -d ' \r\n' | tr '[:upper:]' '[:lower:]')"
+          [ "$actual" = "$want" ] || { echo "::error::TakeoffPal-Mac-arm64.zip is not the approved build"; exit 1; }
+          echo "### Checked candidate: $TAG, zip $want, workflow $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
   dmg:
+    needs: candidate
     runs-on: macos-15
     timeout-minutes: 60  # Notarization usually takes minutes, sometimes much longer.
     environment: signing

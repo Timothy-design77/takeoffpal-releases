@@ -14,6 +14,8 @@ on:
       - .github/workflows/ship.yml
       - .github/signing-policy.json
       - .github/tests/test_ship_mac_gate.py
+      - .github/mac-manifest.py
+      - .github/windows-sign-tools.py
   workflow_dispatch:
 
 permissions:
