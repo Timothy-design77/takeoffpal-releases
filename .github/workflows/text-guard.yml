@@ -1,7 +1,8 @@
 name: Text guard
-# The customer-text guard (Estimator tools/guard, copied to .github/guard) on every PR: the download page, the tester
-# guide, installer and launcher strings this PR adds must not say "beta", give a trial length or a price, name a person
-# or a banned name, leave a placeholder or hold a secret. Text already here is reported by Release preflight.
+# The customer-text guard on every PR (the download page, the tester guide, installer and launcher strings). The
+# checker is the BASE branch's copy in .github/guard, read with git show into a scratch folder, so a PR cannot change
+# what judges it; the merge result is computed and read as git objects. A base with no checker fails (it never passes
+# silently). Read-only, no secrets.
 on:
   pull_request:
 
@@ -17,10 +18,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Customer text this PR adds
+      - name: Customer text the merge adds, judged by the base's checker
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git show "$BASE:.github/guard/customer_text.py" > /dev/null 2>&1 || { echo "the base has no guard yet; using this PR's copy"; }
-          python3 -I .github/guard/customer_text.py --repo . --diff "$BASE" --head "$HEAD"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/guard"
+          for f in rules.py customer_text.py gittree.py allowlist.json; do
+            git show "$BASE:.github/guard/$f" > "$RUNNER_TEMP/guard/$f" || { echo "::error::the base branch has no .github/guard/$f"; exit 1; }
+          done
+          python3 -I "$RUNNER_TEMP/guard/customer_text.py" --repo . --diff "$BASE" --head "$HEAD" --merge

@@ -50,7 +50,8 @@ SURFACE_MAP = (
     ('site/*.html', 'site'), ('site/*/index.html', 'site'), ('site/api/*.py', 'site'), ('site/*.js', 'site'),
     ('site/vercel.json', 'site'),
     ('frontend/index.html', 'app'), ('frontend/public/*.webmanifest', 'app'), ('frontend/src/*.ts', 'app'),
-    ('frontend/src/*.tsx', 'app'), ('src/estimator/*.py', 'app'),
+    ('frontend/src/*.tsx', 'app'), ('src/estimator/*.py', 'app'), ('src/estimator/*.csv', 'app'),
+    ('src/estimator/*.json', 'app'),
     ('ship/windows/*.nsi', 'installer'), ('ship/unix/*', 'installer'), ('ship/mac/*', 'installer'),
     ('.github/windows/*.nsi', 'installer'), ('.github/windows/*.ps1', 'installer'), ('.github/*.ps1', 'installer'),
     ('.github/*.sh', 'installer'),
@@ -126,18 +127,30 @@ def ts_strings(text: str) -> list[tuple[int, int, str]]:
 
 
 class _Shown(HTMLParser):
-    """Visible text, displayed attributes and script strings of an HTML page, with line numbers (site/check.py's Shown,
-    which reads the same things; that class keeps no positions)."""
+    """What a customer reads on a page, as rendered: text runs joined across inline markup ("Be<b>ta</b>" is one word,
+    as in site/check.py's Shown), then displayed attributes, link targets and script strings, with line numbers."""
+    INLINE = {'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'dfn', 'em', 'i', 'kbd', 'mark', 'q', 's', 'samp',
+              'small', 'span', 'strong', 'sub', 'sup', 'time', 'u', 'var', 'wbr', 'label', 'font'}
     SHOWN = {'alt', 'title', 'placeholder', 'value', 'label', 'data-done', 'content', 'aria-label', 'aria-description',
-             'aria-placeholder', 'aria-roledescription', 'aria-valuetext', 'href'}
+             'aria-placeholder', 'aria-roledescription', 'aria-valuetext', 'href', 'src', 'action'}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.found: list[tuple[int, int, str]] = []
-        self.tag = ''
+        self.stack: list[str] = []
+        self.block, self.block_line = [], 0
+
+    def flush(self):
+        text = ''.join(self.block)
+        if text.strip():
+            self.found.append((self.block_line, self.getpos()[0], text))
+        self.block = []
 
     def handle_starttag(self, tag, attrs):
-        self.tag = tag
+        if tag not in self.INLINE:
+            self.flush()
+        if tag not in ('br', 'img', 'input', 'meta', 'link', 'hr', 'wbr', 'source'):
+            self.stack.append(tag)
         line = self.getpos()[0]
         for name, value in attrs:
             if value and (name in self.SHOWN or name.startswith('data-') and ' ' in value):
@@ -145,21 +158,34 @@ class _Shown(HTMLParser):
             elif value and name.startswith('on'):
                 self.found += [(line, line, s) for _, _, s in ts_strings(value)]
 
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if self.stack and self.stack[-1] == tag:
+            self.stack.pop()
+
     def handle_endtag(self, tag):
-        self.tag = ''
+        if tag not in self.INLINE:
+            self.flush()
+        if tag in self.stack:
+            while self.stack and self.stack.pop() != tag:
+                pass
 
     def handle_data(self, data):
+        current = self.stack[-1] if self.stack else ''
         line = self.getpos()[0]
-        if self.tag == 'script':
+        if current == 'script':
             self.found += [(line + a - 1, line + b - 1, s) for a, b, s in ts_strings(data)]
-        elif self.tag != 'style' and data.strip():
-            self.found.append((line, line + data.count('\n'), data))
+        elif current != 'style':
+            if not self.block:
+                self.block_line = line
+            self.block.append(data)
 
 
 def html_strings(text: str) -> list[tuple[int, int, str]]:
     parser = _Shown()
     parser.feed(re.sub(r'<!--.*?-->', lambda m: '\n' * m.group(0).count('\n'), text, flags=re.S))
     parser.close()
+    parser.flush()
     return parser.found
 
 
@@ -251,10 +277,10 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True).stdout
 
 
-def added_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
-    """Each changed file's added line numbers, in the head version (base...head: from the merge base)."""
-    out = _git(repo, 'diff', '--no-color', '--no-ext-diff', '--unified=0', '--diff-filter=AMR', '-M',
-               f'{base}...{head}')
+def changes(repo: Path, base: str, target: str) -> tuple[dict[str, set[int]], set[str]]:
+    """Each changed file's added line numbers in `target` (a commit or the computed merge tree), and the files that
+    were renamed or copied into place (scanned whole: a rename adds no lines but can move text onto a customer path)."""
+    out = _git(repo, 'diff', '--no-color', '--no-ext-diff', '--unified=0', '--diff-filter=ACMR', '-M', '-C', base, target)
     added: dict[str, set[int]] = {}
     path = None
     for line in out.splitlines():
@@ -264,19 +290,39 @@ def added_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
             match = re.match(r'@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', line)
             start, count = int(match.group(1)), int(match.group(2) or 1)
             added.setdefault(path, set()).update(range(start, start + count))
-    return added
+    moved = set()
+    for row in _git(repo, 'diff', '--name-status', '-M', '-C', '--diff-filter=RC', base, target).splitlines():
+        parts = row.split('\t')
+        if len(parts) == 3:
+            moved.add(parts[2])
+    return added, moved
 
 
-def read(repo: Path, head: str | None, path: str) -> str | None:
-    try:
-        data = (_git(repo, 'show', f'{head}:{path}') if head else (repo / path).read_text(encoding='utf-8'))
-    except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
-        return None
-    return data if '\x00' not in data else None
+CODE = ('.py', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.json', '.html', '.htm', '.nsi', '.ps1', '.sh', '.webmanifest',
+        '.xml', '.plist', '.yml', '.yaml', '.toml', '.txt', '.csv')
 
 
-def scan_file(path: str, text: str, lines: set[int] | None, allow, surfaces=SURFACE_MAP) -> list[Finding]:
+def classify(path: str, surfaces) -> str | None:
+    """The surface whose rules apply to `path`: a customer surface, 'internal' legal material, 'k14' for any other
+    file that could carry customer copy, or None (tests, tooling, docs and history)."""
+    if fnmatch.fnmatchcase(path, 'legal/internal/*'):
+        return 'internal'
     surface = surface_of(path, surfaces)
+    if surface or any(fnmatch.fnmatchcase(path, pattern) for pattern in NOT_CUSTOMER):
+        return surface
+    return 'k14' if path.lower().endswith(CODE) else None
+
+
+# Fixtures and evidence logs hold fake secret shapes on purpose; --full leaves them to history-aware push protection.
+FIXTURES = ('tests/', '.proof', 'journeys/fixtures/', 'tools/guard/tests/', 'tools/qualify/tests/')
+
+
+def scan_file(path: str, text: str, lines: set[int] | None, allow, surfaces=SURFACE_MAP, full: bool = False) -> list[Finding]:
+    surface = classify(path, surfaces)
+    if full and surface == 'k14':
+        surface = None  # K14 is about what a change adds; --full reads the customer surfaces themselves
+    if full and path.startswith(FIXTURES):
+        return []
     findings = []
     if surface:
         rendered = any(fnmatch.fnmatchcase(path, pattern) for pattern in RENDERED)
@@ -284,27 +330,52 @@ def scan_file(path: str, text: str, lines: set[int] | None, allow, surfaces=SURF
             if lines is not None and not lines & set(range(first, last + 1)):
                 continue
             for hit in rules.check_text(allowed(path, value, allow), surface, rendered):
-                findings.append(Finding(path, first, hit.rule, hit.found))
-    # K10 applies to every added line of every file, customer text or not.
+                if not hit.rule.startswith('K10'):
+                    findings.append(Finding(path, first, hit.rule, hit.found))
+    # K10 runs on every line (added lines in a PR) of every text file, customer text or not, fully redacted.
     for n, line in enumerate(text.splitlines(), 1):
-        if (lines is None or n in lines) and (found := rules.SECRET.search(line)) and not surface:
-            findings.append(Finding(path, n, 'K10 secret', found.group(0)[:6] + '…'))
+        if lines is None or n in lines:
+            if rules.SECRET.search(line):
+                findings.append(Finding(path, n, 'K10 secret', '(redacted)'))
+            elif surface and surface not in ('k14',) and any(rules.luhn(m.group(0)) for m in rules.CARD.finditer(line)):
+                findings.append(Finding(path, n, 'K10 card number', '(redacted)'))
     return findings
 
 
-def scan(repo: Path, base: str | None, head: str | None) -> list[Finding]:
+def scan(repo: Path, base: str | None, head: str | None, tree=None) -> list[Finding]:
+    """With `base`: what `head` (or the merge `tree`) adds over `base`. Without: every tracked text file."""
     allow, surfaces = load_allowlist(), surfaces_for(repo)
     findings: list[Finding] = []
     if base:
-        for path, lines in sorted(added_lines(repo, base, head or 'HEAD').items()):
-            text = read(repo, head or 'HEAD', path)
+        target = tree.treeish if tree is not None else (head or 'HEAD')
+        added, moved = changes(repo, base, target)
+        for path in sorted(set(added) | moved):
+            text = read(repo, target, path, tree)
             if text is not None:
-                findings += scan_file(path, text, lines, allow, surfaces)
+                findings += scan_file(path, text, None if path in moved else added.get(path, set()), allow, surfaces)
     else:
         for path in _git(repo, 'ls-files').splitlines():
-            if surface_of(path, surfaces) and (text := read(repo, None, path)) is not None:
-                findings += scan_file(path, text, None, allow, surfaces)
+            if (text := read(repo, None, path)) is not None:
+                findings += scan_file(path, text, None, allow, surfaces, full=True)
     return findings
+
+
+def read(repo: Path, head: str | None, path: str, tree=None) -> str | None:
+    try:
+        if tree is not None:
+            data = tree.read(path).decode('utf-8')
+        elif head:
+            data = _git(repo, 'show', f'{head}:{path}')
+        else:
+            full = repo / path
+            if full.is_symlink() or not full.is_file():
+                return None
+            data = full.read_text(encoding='utf-8')
+    except (subprocess.CalledProcessError, UnicodeDecodeError, OSError):
+        return None
+    except Exception as error:  # gittree.Unsafe: a symlink or submodule on a changed path
+        return f'\x00unsafe {type(error).__name__}'
+    return data if '\x00' not in data else None
 
 
 def main(argv=None) -> int:
@@ -314,12 +385,24 @@ def main(argv=None) -> int:
     group.add_argument('--diff', metavar='BASE')
     group.add_argument('--full', action='store_true')
     parser.add_argument('--head', default=None)
+    parser.add_argument('--merge', action='store_true',
+                        help='with --diff and --head: check the merge of head into the base, computed here')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args(argv)
-    findings = scan(args.repo.resolve(), args.diff, args.head)
+    repo = args.repo.resolve()
+    tree = None
+    if args.merge:
+        from gittree import Tree, Unsafe
+        try:
+            tree = Tree.merge(repo, args.diff, args.head or 'HEAD')
+        except Unsafe as error:
+            print(f'::error::{rules.clean(str(error), 120)}')
+            return 1
+    findings = scan(repo, args.diff, args.head, tree)
     for finding in findings:
-        print(f'::error file={finding.path},line={finding.line}::{finding.rule}: {finding.found}'
-              if args.diff else str(finding))
+        where = rules.clean(finding.path, 200)
+        print(f'::error file={where},line={finding.line}::{finding.rule}: {finding.found}' if args.diff
+              else f'{where}:{finding.line}: {finding.rule}: {finding.found}')
     if args.json:
         args.json.write_text(json.dumps([vars(f) for f in findings], indent=1) + '\n', encoding='utf-8')
     what = f'lines added since {args.diff[:12]}' if args.diff else 'every customer string'

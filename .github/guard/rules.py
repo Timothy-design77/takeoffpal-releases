@@ -32,33 +32,44 @@ BETA = re.compile(r'beta')
 
 # K2(b): a trial length. Always a failure in customer text, whatever is approved.
 _NUM = (r'(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fourteen|fifteen|twenty|'
-        r'thirty|forty|forty-five|sixty|ninety|couple(?: of)?|few)')
-_UNIT = r'(?:days?|weeks?|wks?|months?|mos?|hours?|hrs?)'
+        r'thirty|forty|forty-five|sixty|ninety|couple(?: of)?|few|half an?|half)')
+_UNIT = r'(?:days?|weeks?|wks?|fortnights?|months?|mos?|hours?|hrs?|d|wk|mo)'
 _COUNT = _NUM.replace('|a|an|', '|')  # "once a day the trial checks..." is a frequency, not a length
 TRIAL_LENGTH = re.compile('|'.join((
-    rf'\b{_NUM}[- ]{_UNIT}\s+(?:free|trial|on us|of free|risk[- ]free)',
+    rf'\b{_NUM}[- ]?{_UNIT}\s+(?:free|trial|on us|of free|risk[- ]free)\b',
     rf'\b(?:free|trial)\s+(?:for\s+)?{_NUM}[- ]{_UNIT}\b',
-    rf'\b{_NUM}[- ]day\s+(?:free\s+)?trial\b',
-    r'\bfirst (?:week|month) free\b',
-    r'\b(?:\d+|a|one|two) ?(?:wk|week|mo|month)s? trial\b',
+    rf'\b{_NUM}[- ]?(?:day|week|fortnight|month)\s+(?:free\s+)?trial\b',
+    r'\bfirst (?:week|fortnight|month) (?:is )?free\b',
+    r'\ba fortnight\b[^.!?]{0,40}\btrial\b|\btrial\b[^.!?]{0,60}\b(?:a )?fortnight\b',
+    r'\bbiweekly trial\b',
     rf'\b(?:left|remaining) in your (?:free )?trial\b',
-    rf'\btrial\b[^.!?]{{0,60}}\b(?:expires|ends) in\s+{_NUM}',
+    rf'\btrial\b[^.!?]{{0,60}}\b(?:expires|ends|is over) in\s+{_NUM}',
     rf'\btrial\b[^.!?]{{0,60}}\b{_COUNT}[- ]{_UNIT}\b',
     rf'\b{_COUNT}[- ]{_UNIT}\b[^.!?]{{0,40}}\btrial\b',
 )))
+# Exact, reviewed exceptions (GUARD-SPEC K2(b)): a cadence ("checks in every 2 days", "once a day"), the call-attempt
+# phrase and the offline limit are not a trial length. Each is an exact phrase, matched on the normalized sentence.
+TRIAL_EXCEPTIONS = re.compile(
+    r'\b(?:every|each|once (?:a|every)|twice (?:a|every)|per)\s+(?:\d+\s+|other\s+)?(?:day|days|week|weeks|hour|hours)\b'
+    r'|\bin any 24 hours\b|\bafter the last successful check\b|\bafter its last check\b')
 
-# K3: a price. Currency signs and words, per-period and per-seat pricing. `${` is a template, never a price.
+# K3: a price. Currency signs and words, per-period and per-seat pricing. `${` is a template, never a price; a lone
+# "$1".."$9" is a regular-expression or NSIS back-reference, never a price ("$29" and "$5.00" are prices).
 PRICE = re.compile('|'.join((
-    r'[$€£¢]\s?\d',
+    r'[€£¢]\s?\d',
+    r'\$\s?(?:\d{2,}|\d[.,]\d)',
+    r'(?<![\w\\])\$\d(?![\w])(?=.*[a-z]{3})',
     r'\b\d[\d,.]*\s?(?:usd|dollars?|bucks|cents)\b',
     r'\busd\b',
     r'\d\s?/\s?(?:mo|month|seat|user|yr|year)\b',
     r'\bper (?:seat|user)\b',
     r'\d[\d,.]*\s?(?:a|per) (?:month|year|seat|user)\b',
+    r'\b\d+(?:\.\d+)?\s?(?:%|percent\b)',
 )))
-# In the app's own screens prices are the product (an estimate has unit prices), so there a price counts only in a
-# string about what Takeoff Pal itself costs.
-OWN_PRICE_CONTEXT = re.compile(r'\b(?:subscri\w*|plan|trial|seat|license|billing|takeoff pal|upgrade|renew\w*)\b')
+# In the app's own screens prices are the product (an estimate has unit prices and "price per seat" can be an estimate
+# line), so there a price counts only in a sentence about what Takeoff Pal itself costs.
+OWN_PRICE_CONTEXT = re.compile(r'\b(?:subscri\w*|takeoff pal|your plan|our plan|monthly plan|billing|license fee|'
+                               r'renew\w*|free trial|your trial)\b')
 
 # K4: names that must never appear (customers, suppliers, people), as (length, first 16 hex of sha256 of the
 # lowercase word), so this file does not spell them. Matched as a substring of letters, so compounds and hosts count.
@@ -83,13 +94,20 @@ APP_PLACEHOLDER = re.compile('|'.join(_MARKERS))
 DRAFT = re.compile(r'\bDRAFT\b')  # case-sensitive: an app screen may say "draft" about a job
 UNRENDERED = re.compile(r'\{\{\s*[A-Za-z_]+\s*\}\}')  # only in rendered output (pages, emails), never in a template
 
+# K8: the operator. A document's first operator mention is this sentence; "TakeoffPal" stands alone only as
+# "TakeoffPal LLC" or inside an email address or domain (site/check.py OPERATOR_LINE).
+OPERATOR_LINE = ('TakeoffPal LLC, a Florida limited liability company, doing business as Takeoff Pal (Florida document '
+                 'number L26000568083)')
+OPERATOR_SENTENCE = f'Takeoff Pal is operated by {OPERATOR_LINE}.'
+BARE_BRAND = re.compile(r'(?<![@\w.-])TakeoffPal\b(?!-| LLC\b)(?!\.\w)(?!@)')
+
 # K9: the owner's personal name in customer text (the first name as a whole word, the surname anywhere).
 PERSONAL = re.compile(r'\btim\b|dunkin', re.IGNORECASE)
 
 # K10: secrets, in any added line of any file. Same pattern as site/check.py SECRET, minus the card-number part, which
 # is checked with Luhn on customer text only (long digit runs are everywhere in fixtures).
 SECRET = re.compile(
-    r'polar_(?:oat|pat|at|rt|cst)_\w+|\bsk-[\w-]{16,}|\bgh[pousr]_\w{30,}|github_pat_\w+|\beyJ[\w-]{8,}\.[\w-]{8,}\.'
+    r'polar_(?:oat|pat|at|rt|cst)_\w+|(?<![\w-])sk-(?:proj-|ant-)?(?=[\w-]*\d)(?=[\w-]*[A-Z])[A-Za-z0-9_-]{40,}|\bgh[pousr]_\w{30,}|github_pat_\w+|\beyJ[\w-]{8,}\.[\w-]{8,}\.'
     r'|\b(?:[sr]k|rkcs)_(?:live|test)_\w+|\bwhsec_\w+|BEGIN [A-Z ]*PRIVATE KEY|\bAKIA[0-9A-Z]{16}\b')
 CARD = re.compile(r'\b(?:\d[ -]?){13,19}\b')
 
@@ -126,7 +144,16 @@ class Hit:
 
 # Which rules apply where. 'app' is the app's own screens (prices only about Takeoff Pal itself); 'rendered' adds the
 # check for a {{FIELD}} left unfilled.
-SURFACES = ('legal', 'site', 'email', 'installer', 'app')
+SURFACES = ('legal', 'site', 'email', 'installer', 'app', 'k14', 'internal')
+# K14: a string in a file outside every customer surface gets K1-K4, so customer copy cannot move into an unlisted file
+# to avoid the checks. Internal legal material (legal/internal) gets K4 and K10 (GUARD-SPEC 2.2).
+ONLY = {'k14': ('K1', 'K2', 'K3', 'K4'), 'internal': ('K4', 'K10')}
+
+
+def clean(text: str, width: int = 60) -> str:
+    """Candidate text made safe for a log line: one line, no workflow commands, no markup, at most `width` chars."""
+    text = re.sub(r'[^A-Za-z0-9 _.,;:\'"?!()/+#=\[\]-]', ' ', text.replace('::', ' '))
+    return ' '.join(text.split())[:width]
 
 
 def check_text(text: str, surface: str, rendered: bool = False) -> list[Hit]:
@@ -136,11 +163,14 @@ def check_text(text: str, surface: str, rendered: bool = False) -> list[Hit]:
     hits = []
     if (found := BETA.search(said)):
         hits.append(Hit('K1 beta', _around(said, found)))
-    if (found := TRIAL_LENGTH.search(said)):
+    if (found := TRIAL_LENGTH.search(said)) and not TRIAL_EXCEPTIONS.search(found.group(0)) and not (
+            TRIAL_EXCEPTIONS.search(said) and not re.search(r'\b(?:free|lasts?|ends?|expires?|left|long)\b', said)):
         hits.append(Hit('K2 trial length', found.group(0)))
     app = surface == 'app'
-    # A bare token ("usd", "$1" as a regex back-reference, an NSIS "$0") is code, not a sentence about a price.
-    found = PRICE.search(said) if ' ' in said else None
+    # A bare lowercase token such as "usd" is an API value, not a sentence about a price; "$29" alone still is.
+    found = PRICE.search(said)
+    if found and ' ' not in said and not re.search(r'[$€£¢]\s?\d', said):
+        found = None
     if found and (not app or OWN_PRICE_CONTEXT.search(said)):
         hits.append(Hit('K3 price', found.group(0)))
     if (word := banned_word(said, APP_COMMON_WORDS if app else frozenset())):
@@ -157,7 +187,9 @@ def check_text(text: str, surface: str, rendered: bool = False) -> list[Hit]:
         if luhn(found.group(0)):
             hits.append(Hit('K10 card number', '…' + re.sub(r'\D', '', found.group(0))[-4:]))
             break
-    return hits
+    if surface in ONLY:
+        hits = [hit for hit in hits if hit.rule.startswith(ONLY[surface])]
+    return [Hit(hit.rule, clean(hit.found)) for hit in hits]
 
 
 def _around(text: str, found: re.Match, width: int = 30) -> str:

@@ -1,0 +1,247 @@
+name: Promotion gate
+# The release promotion check (GUARD-SPEC r4 section 6; Sol L14 review findings 1 and 3; OPS-PLAN 3.3 and 6.3).
+# Ship calls it as a job (`uses: ./.github/workflows/promotion-gate.yml`) inside its release-assets lock, so nothing can
+# change the draft between this check and publishing; Ship's publish job then compares GitHub's digests with
+# promotion-assets.json right before publishing, and Ship's AWS signer request carries promotion.json so Tim's approval
+# screen shows the same bytes. It never tags, publishes or edits anything. It defines no concurrency of its own
+# (a called workflow inside Ship's lock would deadlock on the same group); run alone, it is read-only.
+#
+# It binds: the draft's release id and GitHub's sha256 digest of every asset; the tag's full Estimator commit (on
+# combo/v5.2.0); the pinned verifier commit. It requires: the legal guard in promotion mode on that commit (a signed,
+# CURRENT legal record pinned by .legal-source.json, the bundle byte for byte); the customer-text guard over everything
+# that ships; on each installer's own OS, the unpacked app's bundled legal files byte for byte the commit's, and a signed,
+# unexpired, non-replayed model policy naming that installer's bundled runtime; this repository's checker copy equal to
+# the verifier's. profile pre-signing can waive only the named exceptions (no-model-policy, unsigned-legal), with a
+# reason; both are written into promotion.json for the signer screen.
+on:
+  workflow_call:
+    inputs:
+      tag: {type: string, required: true}
+      profile: {type: string, required: false, default: signed}
+      exceptions: {type: string, required: false, default: ''}
+      reason: {type: string, required: false, default: ''}
+    outputs:
+      attestation_sha256:
+        value: ${{ jobs.attest.outputs.sha256 }}
+  workflow_dispatch:
+    inputs:
+      tag: {description: 'Draft release (v<version>-<commit8>)', required: true}
+      profile: {description: 'signed or pre-signing', required: false, default: signed}
+      exceptions: {description: 'pre-signing only: no-model-policy and/or unsigned-legal, space separated', required: false, default: ''}
+      reason: {description: 'pre-signing only: why (shown on the signer screen)', required: false, default: ''}
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ inputs.tag }}
+  GUARD_TOOLS_COMMIT: '2ca2391c8c052e8100eb6196f91c17e35f51d221'  # Estimator's reviewed verifier (tools/guard, tools/qualify, tools/release)
+  LEGAL_APPROVER_KEY: ''        # Tim's legal approval public key, once made (GUARD-SPEC 7)
+  MODEL_POLICY_PUBLIC_KEY: ''   # the release signer's model-policy public key, once made (OPS-PLAN 3.3)
+
+jobs:
+  bind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ship  # only for the read-only Estimator deploy key
+    permissions:
+      contents: write  # only to read a draft release
+    outputs:
+      commit: ${{ steps.commit.outputs.full }}
+      previous_policy: ${{ steps.commit.outputs.previous_policy }}
+      allow: ${{ steps.profile.outputs.allow }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Profile and exceptions
+        id: profile
+        env:
+          PROFILE: ${{ inputs.profile }}
+          EXCEPTIONS: ${{ inputs.exceptions }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          allow=""
+          case "$PROFILE" in
+            signed) [ -z "$EXCEPTIONS" ] || { echo "::error::the signed profile takes no exceptions"; exit 1; } ;;
+            pre-signing)
+              [ -n "$REASON" ] || { echo "::error::pre-signing needs a reason for the signer screen"; exit 1; }
+              for e in $EXCEPTIONS; do
+                case "$e" in no-model-policy|unsigned-legal) allow="$allow $e" ;; *) echo "::error::unknown exception $e"; exit 1 ;; esac
+              done ;;
+            *) echo "::error::profile must be signed or pre-signing"; exit 1 ;;
+          esac
+          echo "allow=${allow# }" >> "$GITHUB_OUTPUT"
+      - name: The draft, its id and GitHub's digest of every asset
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" --jq "[.[] | select(.tag_name == \"$TAG\" and .draft)] | first" > "$RUNNER_TEMP/release.json"
+          python3 -I - "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/bind.json" <<'PY'
+          import json, re, sys
+          release = json.load(open(sys.argv[1]))
+          assert release and release.get('draft'), 'no draft release with this tag'
+          assets = {a['name']: a['digest'].split(':', 1)[1] for a in release['assets']}
+          assert all(re.fullmatch(r'[0-9a-f]{64}', d) for d in assets.values()), 'an asset has no sha256 digest'
+          json.dump({'tag': release['tag_name'], 'release_id': release['id'], 'assets': assets}, open(sys.argv[2], 'w'), indent=1)
+          PY
+          cat "$RUNNER_TEMP/bind.json"
+      - name: Estimator (full history) and the pinned verifier
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/k" && chmod 600 "$RUNNER_TEMP/k"
+          export GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/k' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q --no-checkout git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/est"
+          git -C "$RUNNER_TEMP/est" fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+          rm "$RUNNER_TEMP/k"
+          git -C "$RUNNER_TEMP/est" worktree add -q --detach "$RUNNER_TEMP/verifier" "$GUARD_TOOLS_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/verifier" rev-parse HEAD)" = "$GUARD_TOOLS_COMMIT"
+      - name: The release commit is on combo/v5.2.0; the last shipped policy version
+        id: commit
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ -([0-9a-f]{8})$ ]] || { echo "::error::$TAG does not end in -<commit8>"; exit 1; }
+          full="$(git -C "$RUNNER_TEMP/est" rev-parse --verify "${BASH_REMATCH[1]}^{commit}")"
+          git -C "$RUNNER_TEMP/est" merge-base --is-ancestor "$full" origin/combo/v5.2.0 || { echo "::error::$full is not on combo/v5.2.0"; exit 1; }
+          git -C "$RUNNER_TEMP/est" worktree add -q --detach "$RUNNER_TEMP/release" "$full"
+          previous=0
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          if [[ "$latest" =~ -([0-9a-f]{8})$ ]]; then
+            previous="$(git -C "$RUNNER_TEMP/est" show "${BASH_REMATCH[1]}:src/estimator/application/qualified-models.json" 2>/dev/null \
+              | python3 -I -c 'import json,sys; print(int(json.load(sys.stdin).get("policy_version") or 0))' 2>/dev/null || echo 0)"
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"; echo "previous_policy=$previous" >> "$GITHUB_OUTPUT"
+      - name: Legal guard, promotion mode, on the release commit
+        env:
+          ALLOW: ${{ steps.profile.outputs.allow }}
+        run: |
+          set -euo pipefail
+          mode=--promotion
+          case " $ALLOW " in *" unsigned-legal "*) mode=""; echo "::warning::EXCEPTION unsigned-legal: the bundle is checked against its fingerprints, not a signed record" ;; esac
+          python3 -I "$RUNNER_TEMP/verifier/tools/guard/legal_guard.py" --repo "$RUNNER_TEMP/est" --tree "${{ steps.commit.outputs.full }}" --surfaces app $mode
+      - name: Customer text in everything that ships
+        run: python3 -I "$RUNNER_TEMP/verifier/tools/guard/customer_text.py" --repo "$RUNNER_TEMP/release" --full
+      - name: This repository's checker copy is the verifier's
+        run: |
+          for f in rules.py customer_text.py gittree.py allowlist.json; do
+            cmp -s ".github/guard/$f" "$RUNNER_TEMP/verifier/tools/guard/$f" || { echo "::error::.github/guard/$f differs from the verifier"; exit 1; }
+          done
+          python3 -I "$RUNNER_TEMP/verifier/tools/guard/customer_text.py" --repo . --full
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: promotion-bind-${{ inputs.tag }}
+          path: ${{ runner.temp }}/bind.json
+
+  artifact:
+    needs: bind
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, installer: TakeoffPal-Setup.exe, platform: win32}
+          - {os: ubuntu-latest, installer: TakeoffPal-Linux-x86_64.AppImage, platform: linux}
+          - {os: macos-15, installer: TakeoffPal-Mac-arm64.dmg, platform: darwin}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    environment: ship
+    permissions:
+      contents: write  # only to read a draft release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: promotion-bind-${{ inputs.tag }}
+          path: ${{ runner.temp }}/bind
+      - name: The installer, exactly the bound bytes
+        env:
+          INSTALLER: ${{ matrix.installer }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -D "$RUNNER_TEMP/in"
+          uv run -q --no-project --python 3.12 python -I -c "import hashlib,json,sys; d=json.load(open(sys.argv[1]))['assets'][sys.argv[3]]; h=hashlib.sha256(open(sys.argv[2],'rb').read()).hexdigest(); assert h == d, f'{sys.argv[3]} is not the bound bytes'" \
+            "$RUNNER_TEMP/bind/bind.json" "$RUNNER_TEMP/in/$INSTALLER" "$INSTALLER"
+      - name: Estimator and the pinned verifier
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/k" && chmod 600 "$RUNNER_TEMP/k"
+          export GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/k' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q --no-checkout git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/est"
+          rm "$RUNNER_TEMP/k"
+          git -C "$RUNNER_TEMP/est" worktree add -q --detach "$RUNNER_TEMP/verifier" "$GUARD_TOOLS_COMMIT"
+      - name: Unpack with the pinned release gate, then check what it bundles
+        env:
+          INSTALLER: ${{ matrix.installer }}
+          PLATFORM: ${{ matrix.platform }}
+          COMMIT: ${{ needs.bind.outputs.commit }}
+          PREVIOUS: ${{ needs.bind.outputs.previous_policy }}
+          ALLOW: ${{ needs.bind.outputs.allow }}
+        run: |
+          set -euo pipefail
+          root="$(uv run -q --no-project --python 3.12 python -I -c "import sys; sys.path.insert(0, sys.argv[1]); import release_gate as g; from pathlib import Path; print(g.unpack(Path(sys.argv[2]), Path(sys.argv[3]), '7z'))" \
+            "$RUNNER_TEMP/verifier/ship" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/unpacked")"
+          allow=(); case " $ALLOW " in *" no-model-policy "*) allow=(--allow no-model-policy) ;; esac
+          uv run -q --no-project --python 3.12 --with cryptography==46.0.3 python -I "$RUNNER_TEMP/verifier/tools/release/artifact_check.py" \
+            --unpacked "$root" --repo "$RUNNER_TEMP/est" --commit "$COMMIT" --platform "$PLATFORM" --installer "$RUNNER_TEMP/in/$INSTALLER" \
+            --out "$RUNNER_TEMP/evidence-$PLATFORM.json" --policy-key "$MODEL_POLICY_PUBLIC_KEY" --previous-policy-version "$PREVIOUS" "${allow[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: promotion-evidence-${{ matrix.platform }}-${{ inputs.tag }}
+          path: ${{ runner.temp }}/evidence-${{ matrix.platform }}.json
+          if-no-files-found: ignore
+
+  attest:
+    needs: [bind, artifact]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha256: ${{ steps.write.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: promotion-*-${{ inputs.tag }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/in
+      - name: promotion.json and promotion-assets.json
+        id: write
+        env:
+          COMMIT: ${{ needs.bind.outputs.commit }}
+          PROFILE: ${{ inputs.profile }}
+          REASON: ${{ inputs.reason }}
+          ALLOW: ${{ needs.bind.outputs.allow }}
+        run: |
+          set -euo pipefail
+          python3 -I - "$RUNNER_TEMP/in" "$RUNNER_TEMP" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          src, out = Path(sys.argv[1]), Path(sys.argv[2])
+          bind = json.loads((src / 'bind.json').read_text())
+          legs = {p.stem.split('-', 1)[1]: json.loads(p.read_text()) for p in sorted(src.glob('evidence-*.json'))}
+          assert set(legs) == {'win32', 'darwin', 'linux'}, f'missing installer evidence: {sorted(legs)}'
+          assert all(not leg['problems'] for leg in legs.values()), 'an installer failed its check'
+          for leg in legs.values():
+              assert bind['assets'][leg['installer']] == leg['installer_sha256'], 'an installer is not the bound bytes'
+          record = {'tag': bind['tag'], 'release_id': bind['release_id'], 'estimator_commit': os.environ['COMMIT'],
+                    'verifier_commit': os.environ['GUARD_TOOLS_COMMIT'], 'profile': os.environ['PROFILE'],
+                    'exceptions': os.environ['ALLOW'].split(), 'reason': os.environ['REASON'],
+                    'assets': bind['assets'], 'installers': legs}
+          (out / 'promotion.json').write_text(json.dumps(record, indent=1, sort_keys=True) + '\n')
+          (out / 'promotion-assets.json').write_text(json.dumps(bind['assets'], indent=1, sort_keys=True) + '\n')
+          PY
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/promotion.json" | cut -c1-64)" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/promotion.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: promotion-${{ inputs.tag }}
+          path: |
+            ${{ runner.temp }}/promotion.json
+            ${{ runner.temp }}/promotion-assets.json
+          retention-days: 90
