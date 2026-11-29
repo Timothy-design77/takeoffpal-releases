@@ -14,7 +14,10 @@ on:
 permissions:
   contents: read
 
-concurrency: ship
+# One lock for every workflow that changes or publishes release assets (windows-sign, mac-dmg, ship).
+concurrency:
+  group: release-assets
+  cancel-in-progress: false
 
 env:
   GH_TOKEN: ${{ github.token }}
@@ -84,31 +87,26 @@ jobs:
             spctl -a -vvv --type open --context context:primary-signature "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
             xcrun stapler validate "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
           fi
-      - name: When signing-policy.json requires it or signing is set up, Setup.exe must be signed by the LLC
+      - name: When signing-policy.json requires it or Setup.exe carries any signature, it must be the LLC's
         if: runner.os == 'Windows'
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
-          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
-          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
         run: |
-          policy="$("$PYTHON" -I .github/windows-sign-tools.py policy windows)"
-          EXPECTED_PUBLISHER="$("$PYTHON" -I .github/windows-sign-tools.py policy signer)"
-          export EXPECTED_PUBLISHER
-          set +e
-          "$PYTHON" -I .github/windows-sign-tools.py ready
-          status=$?
-          set -e
-          # The policy, not whether the signing values happen to be set, decides whether unsigned may ship.
-          if [ "$status" -eq 2 ] && [ "$policy" != required ]; then
+          set -euo pipefail
+          # Git Bash keeps a CR from native Windows output in $(...): strip it, then accept only exact values.
+          policy="$("$PYTHON" -I .github/windows-sign-tools.py policy windows | tr -d '\r')"
+          EXPECTED_PUBLISHER="$("$PYTHON" -I .github/windows-sign-tools.py policy signer | tr -d '\r')"
+          EXPECTED_THUMBPRINTS="$("$PYTHON" -I .github/windows-sign-tools.py policy thumbprints | tr -d '\r')"
+          case "$policy" in required|optional) ;; *) echo "::error::signing-policy.json windows is '$policy'"; exit 1 ;; esac
+          [ -n "$EXPECTED_PUBLISHER" ] || { echo "::error::signing-policy.json has no signer"; exit 1; }
+          export EXPECTED_PUBLISHER EXPECTED_THUMBPRINTS
+          setup="$RUNNER_TEMP/in/TakeoffPal-Setup.exe"
+          status="$(pwsh -NoProfile -Command "(Get-AuthenticodeSignature -LiteralPath '$setup').Status" | tr -d '\r')"
+          # The policy and the file decide, not which secrets exist: unsigned ships only under the explicit
+          # "optional" exception, and any signature present must be valid, timestamped and the LLC's.
+          if [ "$policy" = optional ] && [ "$status" = NotSigned ]; then
+            echo "Setup.exe is unsigned; allowed while signing-policy.json says optional"
             exit 0
           fi
-          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
-            exit "$status"
-          fi
-          pwsh -NoProfile -File .github/sign-windows.ps1 verify "$RUNNER_TEMP/in/TakeoffPal-Setup.exe"
+          pwsh -NoProfile -File .github/sign-windows.ps1 verify "$setup"
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -138,6 +136,16 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs" \
             node .github/check_unix_beta.mjs --artifact "$RUNNER_TEMP/in/$INSTALLER" --output "$RUNNER_TEMP/proof"
+      - name: Record the digest of the exact installer this leg verified
+        run: |
+          mkdir -p "$RUNNER_TEMP/verified"
+          "$PYTHON" -I -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" \
+            "$RUNNER_TEMP/in/$INSTALLER" > "$RUNNER_TEMP/verified/$INSTALLER.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verified-${{ matrix.os }}
+          path: ${{ runner.temp }}/verified/
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -161,33 +169,38 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: verified-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/verified
+      - name: The draft is exactly what the checks verified, with a signed, exact update note
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/draft"
+          previous=-
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2> /dev/null || true)"
+          if [ -n "$latest" ] && [ "$latest" != "$TAG" ]; then
+            gh release download "$latest" -R "$GITHUB_REPOSITORY" -p latest.json -D "$RUNNER_TEMP/previous"
+            previous="$RUNNER_TEMP/previous/latest.json"
+          fi
+          uv run -q --no-project --with cryptography==46.0.3 python -I .github/release-check.py check "$RUNNER_TEMP/draft" \
+            "$RUNNER_TEMP/verified" "$GITHUB_REPOSITORY" "$TAG" .github/update-public-key.txt "$previous" "$RUNNER_TEMP/approved.json"
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
         run: |
-          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
-          expected="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256 latest.json latest.json.sig"
-          [ "$assets" = "$expected" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files and latest.json(.sig), not: $assets"; exit 1; }
-          # The update note installed builds read must name this release's Windows installer (the app checks the signature).
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
-          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
-          import json, sys
-          d, repo, tag = sys.argv[1:]
-          note = json.load(open(f"{d}/latest.json"))
-          w = note["windows"]
-          url = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Setup.exe"
-          assert w["url"].lower() == url.lower(), f"latest.json windows url {w['url']!r} is not {url}"
-          sha = open(f"{d}/TakeoffPal-Setup.exe.sha256").read().split()[0]
-          assert w["sha256"].lower() == sha.lower(), f"latest.json windows sha256 {w['sha256']!r} is not {sha}"
-          if "mac" in note:
-              m = note["mac"]
-              murl = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
-              assert m["url"].lower() == murl.lower(), f"latest.json mac url {m['url']!r} is not {murl}"
-              msha = open(f"{d}/TakeoffPal-Mac-arm64.dmg.sha256").read().split()[0]
-              assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
-          EOF
+          set -euo pipefail
+          # Right before publishing: GitHub's own digests of every asset must still be the checked bytes.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/assets.json"
+          python3 -I .github/release-check.py digests "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/assets.json" draft
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/releases-key" && chmod 600 "$RUNNER_TEMP/releases-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/releases-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          # Published releases are immutable; confirm what went out is still the checked set.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/assets.json"
+          python3 -I .github/release-check.py digests "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/assets.json" published

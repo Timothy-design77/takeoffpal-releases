@@ -12,6 +12,10 @@ on:
       - .github/signing-policy.json
       - .github/windows/**
       - .github/tests/test_windows_sign.py
+      - .github/tests/windows_shell_gate.py
+      - .github/tests/test_release_check.py
+      - .github/release-check.py
+      - .github/update-public-key.txt
       - .github/workflows/windows-sign.yml
       - .github/workflows/windows-sign-selftest.yml
       - .github/workflows/ship.yml
@@ -33,6 +37,8 @@ jobs:
         run: sudo apt-get install -y -q nsis > /dev/null && makensis -VERSION && pwsh -Version
       - name: Fixtures
         run: uv run -q --with pyyaml==6.0.2 python .github/tests/test_windows_sign.py
+      - name: Ship's publish check (exact verified bytes, signed update note)
+        run: uv run -q --no-project --with cryptography==46.0.3 python -I .github/tests/test_release_check.py
 
   real-windows:
     runs-on: windows-latest
@@ -49,6 +55,11 @@ jobs:
           status=$?
           set -e
           [ "$status" -eq 2 ] || { echo "::error::ready exited $status with no values set"; exit 1; }
+      - name: Ship's actual Windows gate in Git Bash (CRLF captures), real Python and PowerShell
+        shell: bash
+        run: |
+          python -m pip install -q pyyaml==6.0.2
+          python -I .github/tests/windows_shell_gate.py
       - name: The verifier on real signatures
         shell: pwsh
         run: |
@@ -59,6 +70,7 @@ jobs:
           if (-not $signed) { Write-Error 'no signtool.exe on the image to use as a signed sample'; exit 1 }
           $verify = '.github/sign-windows.ps1'
           $env:EXPECTED_PUBLISHER = 'Microsoft Corporation'
+          $env:EXPECTED_THUMBPRINTS = ''
           pwsh -NoProfile -File $verify verify $signed.FullName
           if ($LASTEXITCODE -ne 0) { Write-Error 'a real Microsoft signature was refused'; exit 1 }
           $env:EXPECTED_PUBLISHER = 'TakeoffPal LLC'

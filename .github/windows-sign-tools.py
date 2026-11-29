@@ -2,9 +2,12 @@
 """Helpers for the Windows Artifact Signing workflow.
 
 Never print environment values or file contents that might hold secrets.
-Subcommands exit 0 on success. `ready` exits 0 when every Azure signing
-value is set, 2 when none is (signing is skipped), and 1 when only some
-are (a configuration error).
+Output always ends lines with LF, also on Windows, because Git Bash keeps a
+CR in $(...) captures (a "required\r" policy once compared as optional).
+Callers still strip CR at the shell boundary.
+Subcommands exit 0 on success. `ready` reads presence flags only
+(HAS_<NAME>=true, never the values) and exits 0 when every Azure value is
+set, 2 when none is (signing is skipped), and 1 when only some are.
 """
 from __future__ import annotations
 
@@ -37,10 +40,15 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def present(name: str) -> bool:
+    """Presence flags only: the workflow passes HAS_<NAME>: ${{ secrets.<NAME> != '' }}, never the value."""
+    return os.environ.get("HAS_" + name, "").strip().lower() == "true"
+
+
 def cmd_ready(_args: list[str]) -> None:
     """0: every Azure value is set. 2: none is set (sign nothing, as today). 1: only some are set, which is a
     configuration error, never a reason to ship unsigned."""
-    missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
+    missing = [name for name in REQUIRED_ENV if not present(name)]
     if len(missing) == len(REQUIRED_ENV):
         print("Azure signing values absent; leaving the unsigned installer in place.")
         raise SystemExit(2)
@@ -53,17 +61,34 @@ def cmd_ready(_args: list[str]) -> None:
 POLICY = Path(__file__).resolve().parent / "signing-policy.json"
 
 
+def load_policy() -> dict:
+    """signing-policy.json, validated: anything unexpected is an error, never a default."""
+    policy = json.loads(POLICY.read_text(encoding="utf-8"))
+    for system in ("windows", "mac"):
+        if policy.get(system) not in ("required", "optional"):
+            die(f"signing-policy.json {system} must be exactly required or optional")
+    signer = policy.get("signer")
+    if not isinstance(signer, str) or not signer or signer != signer.strip() or any(c in signer for c in "\r\n\t"):
+        die("signing-policy.json signer must be a non-empty name without surrounding spaces")
+    pins = policy.get("windows_thumbprints")
+    if not isinstance(pins, list) or any(
+            not isinstance(p, str) or len(p) != 40 or any(c not in "0123456789ABCDEF" for c in p) for p in pins):
+        die("signing-policy.json windows_thumbprints must be a list of 40-character uppercase SHA-1 thumbprints")
+    if policy["windows"] == "required" and not pins:
+        die("signing-policy.json requires Windows signing but pins no certificate thumbprint")
+    return policy
+
+
 def cmd_policy(_args: list[str]) -> None:
-    """Print signing-policy.json's rule for a system ("required" or "optional"), or its "signer" name."""
-    if len(_args) != 1 or _args[0] not in ("windows", "mac", "signer"):
-        die("usage: windows-sign-tools.py policy windows|mac|signer")
-    value = json.loads(POLICY.read_text(encoding="utf-8")).get(_args[0])
-    if _args[0] == "signer":
-        if not isinstance(value, str) or not value.strip():
-            die("signing-policy.json has no signer")
-    elif value not in ("required", "optional"):
-        die(f"signing-policy.json {_args[0]} must be required or optional")
-    print(value)
+    """Print signing-policy.json's rule for a system ("required" or "optional"), its "signer" name, or the
+    comma-separated approved Windows certificate thumbprints."""
+    if len(_args) != 1 or _args[0] not in ("windows", "mac", "signer", "thumbprints"):
+        die("usage: windows-sign-tools.py policy windows|mac|signer|thumbprints")
+    policy = load_policy()
+    if _args[0] == "thumbprints":
+        print(",".join(policy["windows_thumbprints"]))
+    else:
+        print(policy[_args[0]])
 
 
 def cmd_commit_from_tag(_args: list[str]) -> None:
@@ -77,8 +102,9 @@ def cmd_commit_from_tag(_args: list[str]) -> None:
 
 
 def cmd_check_sha(_args: list[str]) -> None:
-    if len(_args) != 1:
-        die("usage: windows-sign-tools.py check-sha <file>")
+    """<file> matches its .sha256 sidecar, and, when given, the approved digest of the reviewed build."""
+    if len(_args) not in (1, 2):
+        die("usage: windows-sign-tools.py check-sha <file> [approved-sha256]")
     path = Path(_args[0])
     expected = path.with_name(path.name + ".sha256")
     if not path.is_file() or not expected.is_file():
@@ -87,6 +113,8 @@ def cmd_check_sha(_args: list[str]) -> None:
     actual = sha256_file(path)
     if listed.lower() != actual.lower():
         die(f"{path.name} does not match its .sha256")
+    if len(_args) == 2 and _args[1].strip().lower() != actual.lower():
+        die(f"{path.name} is not the approved build (its SHA-256 differs from the approved one)")
     print(f"{path.name} matches its .sha256")
 
 
@@ -109,6 +137,17 @@ def cmd_find_build(_args: list[str]) -> None:
     if len(matches) > 1:
         die(f"expected one build-manifest.json, found {len(matches)}")
     print(matches[0].parent)
+
+
+def cmd_manifest_commit(_args: list[str]) -> None:
+    """The unpacked build's build-manifest.json names the same Estimator commit as the tag."""
+    if len(_args) != 2:
+        die("usage: windows-sign-tools.py manifest-commit <build-dir> <commit8>")
+    manifest = json.loads((Path(_args[0]) / "build-manifest.json").read_text(encoding="utf-8"))
+    source = manifest.get("source_commit")
+    if not isinstance(source, str) or len(source) != 40 or not source.startswith(_args[1]):
+        die("build-manifest.json source_commit does not match the tag's commit")
+    print(source)
 
 
 def cmd_update_manifest(_args: list[str]) -> None:
@@ -175,16 +214,19 @@ def cmd_version_from_tag(_args: list[str]) -> None:
 
 
 def main() -> None:
+    sys.stdout.reconfigure(newline="\n")
+    sys.stderr.reconfigure(newline="\n")
     if len(sys.argv) < 2:
         die(
             "usage: windows-sign-tools.py "
-            "ready|policy|commit-from-tag|check-sha|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
+            "ready|policy|commit-from-tag|check-sha|manifest-commit|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
         )
     commands = {
         "ready": cmd_ready,
         "policy": cmd_policy,
         "commit-from-tag": cmd_commit_from_tag,
         "check-sha": cmd_check_sha,
+        "manifest-commit": cmd_manifest_commit,
         "write-sha": cmd_write_sha,
         "find-build": cmd_find_build,
         "update-manifest": cmd_update_manifest,

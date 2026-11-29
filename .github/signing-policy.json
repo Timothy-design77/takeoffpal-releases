@@ -1,6 +1,7 @@
 {
-  "_what": "Read by ship.yml. 'required': Ship refuses to publish that installer unless it is signed in the signer's name below, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state). Flip to 'required' in a reviewed commit right after the first signed release is Latest; never back without Tim's yes.",
+  "_what": "Read by ship.yml. 'required': Ship refuses to publish that installer unless it is signed in the signer's name below, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state). Flip to 'required' (with the approved certificate pins) in the same reviewed change that promotes the first signed release, so no unsigned successor can follow it; never back without Tim's yes.",
   "windows": "optional",
+  "windows_thumbprints": [],
   "mac": "optional",
   "signer": "TakeoffPal LLC"
 }

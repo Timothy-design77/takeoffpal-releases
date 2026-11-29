@@ -44,6 +44,9 @@ class ReviewFixtures(unittest.TestCase):
         self.env = os.environ.copy()
         for key in REQUIRED:
             self.env.pop(key, None)
+            self.env.pop('HAS_' + key, None)
+        for key in ('EXPECTED_THUMBPRINTS', 'T370_STATUS', 'T370_VERIFY_EXIT'):
+            self.env.pop(key, None)
         self.env['GITHUB_WORKSPACE'] = str(REPO)
         self.env['RUNNER_TEMP'] = str(self.root)
         self.env['PYTHON'] = sys.executable
@@ -51,7 +54,7 @@ class ReviewFixtures(unittest.TestCase):
         self.env['ProgramFiles'] = str(self.root / 'absent-program-files')
         self.env['ProgramFiles(x86)'] = str(self.root / 'absent-program-files-x86')
         self.env['T370_SUBJECT'] = 'CN=TakeoffPal LLC, O=TakeoffPal LLC, L=Fixture, S=Florida, C=US'
-        self.env.pop('EXPECTED_PUBLISHER', None)
+        self.env['EXPECTED_PUBLISHER'] = 'TakeoffPal LLC'  # the workflows always set it from signing-policy.json
 
     def tearDown(self):
         self.temp.cleanup()
@@ -68,26 +71,73 @@ class ReviewFixtures(unittest.TestCase):
                               [sys.executable, str(SCRIPT), *map(str, args)], expected)
 
     def configured(self):
-        self.env.update({name: 'fixture-present' for name in REQUIRED})
+        """What the workflow passes: presence flags for every value, plus the three non-secret account variables
+        the uninstaller hook reads. Never a secret value."""
+        self.env.update({'HAS_' + name: 'true' for name in REQUIRED})
+        self.env.update({name: 'fixture-present' for name in REQUIRED if name.startswith('AZURE_ARTIFACT_SIGNING_')})
 
-    def checkout_with_policy(self, windows):
+    def checkout_with_policy(self, windows, pins=None, signer=None):
         """A copy of the checkout's .github with signing-policy.json's windows rule set to `windows`."""
         copy = self.root / 'checkout'
+        if copy.exists():
+            shutil.rmtree(copy)
         shutil.copytree(REPO / '.github', copy / '.github')
         policy = copy / '.github/signing-policy.json'
         data = json.loads(policy.read_text())
         data['windows'] = windows
+        if pins is not None:
+            data['windows_thumbprints'] = pins
+        if signer is not None:
+            data['signer'] = signer
         policy.write_text(json.dumps(data))
         return copy
 
+    def policy_cli(self, copy, *args, expected=0):
+        return self.run_child('policy ' + ' '.join(args),
+                              [sys.executable, str(copy / '.github/windows-sign-tools.py'), 'policy', *args], expected)
+
     def test_ready_absent_partial_and_present(self):
         self.cli('ready', expected=2)
-        self.env[REQUIRED[0]] = 'fixture-present'
+        self.env['HAS_' + REQUIRED[0]] = 'true'
         partial = self.cli('ready', expected=1)
         self.assertIn('Set all six or none', partial.stderr)
-        self.assertNotIn('fixture-present', partial.stdout + partial.stderr)
+        self.env['HAS_' + REQUIRED[0]] = 'false'
+        self.cli('ready', expected=2)
+        # A secret value in the environment is not a presence flag: only HAS_<NAME>=true counts.
+        self.env.update({name: 'fixture-present' for name in REQUIRED})
+        self.cli('ready', expected=2)
         self.configured()
         self.cli('ready')
+
+    def test_policy_is_validated_strictly(self):
+        pin = 'A' * 40
+        self.assertEqual(self.policy_cli(self.checkout_with_policy('optional'), 'thumbprints').stdout, '\n')
+        self.policy_cli(self.checkout_with_policy('required'), 'windows', expected=1)  # required needs a pin
+        self.assertEqual(self.policy_cli(self.checkout_with_policy('required', [pin]), 'windows').stdout, 'required\n')
+        self.assertEqual(self.policy_cli(self.checkout_with_policy('required', [pin, 'B' * 40]),
+                                         'thumbprints').stdout, f'{pin},{"B" * 40}\n')
+        for bad in ('Required', 'required\r', 'yes', ''):
+            self.policy_cli(self.checkout_with_policy(bad, [pin]), 'windows', expected=1)
+        for pins in (['a' * 40], ['A' * 39], 'A' * 40):
+            self.policy_cli(self.checkout_with_policy('optional', pins), 'windows', expected=1)
+        for signer in ('', ' TakeoffPal LLC', 'TakeoffPal LLC\r'):
+            self.policy_cli(self.checkout_with_policy('optional', signer=signer), 'signer', expected=1)
+
+    def test_approved_digest_and_manifest_commit(self):
+        setup = self.root / 'TakeoffPal-Setup.exe'
+        setup.write_bytes(b'reviewed unsigned installer')
+        self.cli('write-sha', setup)
+        good = hashlib.sha256(setup.read_bytes()).hexdigest()
+        self.cli('check-sha', setup, good)
+        self.cli('check-sha', setup, good.upper())
+        self.cli('check-sha', setup, 'f' * 64, expected=1)
+        build = self.root / 'build'
+        build.mkdir()
+        (build / 'build-manifest.json').write_text(json.dumps({'source_commit': '9212fa1f' + '0' * 32, 'files': {}}))
+        self.cli('manifest-commit', build, '9212fa1f')
+        self.cli('manifest-commit', build, 'b8d77e98', expected=1)
+        (build / 'build-manifest.json').write_text(json.dumps({'source_commit': '9212fa1f', 'files': {}}))
+        self.cli('manifest-commit', build, '9212fa1f', expected=1)
 
     def test_policy_and_commit_from_tag(self):
         self.assertEqual(self.cli('policy', 'signer').stdout.strip(), 'TakeoffPal LLC')
@@ -171,55 +221,74 @@ class ReviewFixtures(unittest.TestCase):
         ready_index = next(i for i, s in enumerate(steps) if s.get('id') == 'ready')
         self.assertTrue(all(s.get('if') == "steps.ready.outputs.sign == 'true'"
                             for s in steps[ready_index + 1:]))
+        # Credentials reach only the steps that use them: no job-level env holds a secret or variable value, the
+        # ready step sees presence flags only, and nothing before the credentialed steps references a secret.
+        job = SIGN['jobs']['sign']
+        self.assertEqual(job['environment'], 'signing')
+        self.assertFalse(any('secrets.' in str(v) or 'vars.' in str(v) for v in job.get('env', {}).values()))
+        ready_env = steps[ready_index]['env']
+        self.assertTrue(all(k.startswith('HAS_') and "!= ''" in v for k, v in ready_env.items()), ready_env)
+        login = next(i for i, s in enumerate(steps) if s.get('name') == 'Azure login')
+        for s in steps[:login]:
+            if s.get('id') == 'ready':
+                continue
+            self.assertNotIn('secrets.', json.dumps(s), s.get('name'))
+        self.assertNotIn('secrets.', json.dumps(SIGN['jobs']['source']).replace('secrets.ESTIMATOR_DEPLOY_KEY', ''))
+        self.assertNotEqual(SIGN['jobs']['source']['environment'], 'signing')
 
-    def test_ship_actual_bash_gate_skips_or_propagates_verifier_failure(self):
+    def ship_gate(self):
+        """The Ship Windows gate's own bash, with pwsh stubbed: -Command answers the Authenticode status
+        ($T370_STATUS), -File (the verifier) records EXPECTED_* and exits $T370_VERIFY_EXIT."""
         body = step(SHIP, 'check',
-                    'When signing-policy.json requires it or signing is set up, Setup.exe must be signed by the LLC')['run']
+                    "When signing-policy.json requires it or Setup.exe carries any signature, it must be the LLC's")['run']
         fake_bin = self.root / 'bin'
-        fake_bin.mkdir()
-        marker = self.root / 'pwsh-called'
+        fake_bin.mkdir(exist_ok=True)
         stub = fake_bin / 'pwsh'
-        stub.write_text('#!/bin/sh\nprintf called > "$T370_MARKER"\nexit 1\n')
+        stub.write_text('#!/bin/sh\n'
+                        'if [ "$2" = -Command ]; then printf "%s${T370_CR:-}\\n" "$T370_STATUS"; exit 0; fi\n'
+                        'printf "%s|%s" "$EXPECTED_PUBLISHER" "$EXPECTED_THUMBPRINTS" > "$T370_MARKER"\n'
+                        'exit "${T370_VERIFY_EXIT:-1}"\n')
         stub.chmod(0o755)
         self.env['PATH'] = str(fake_bin) + os.pathsep + self.env['PATH']
-        self.env['T370_MARKER'] = str(marker)
-        self.run_child('ship absent, policy optional', ['bash', '-e', '-c', body],
-                       cwd=self.checkout_with_policy('optional'))
-        self.assertFalse(marker.exists())
-        shutil.rmtree(self.root / 'checkout')
-        # Required by policy: Ship verifies even though no signing value is set (a deleted secret ships nothing unsigned).
-        self.run_child('ship absent, policy required, verifier fails', ['bash', '-e', '-c', body], 1,
-                       cwd=self.checkout_with_policy('required'))
-        self.assertEqual(marker.read_text(), 'called')
-        marker.unlink()
-        shutil.rmtree(self.root / 'checkout')
-        self.env[REQUIRED[0]] = 'fixture-present'
-        self.run_child('ship partial values', ['bash', '-e', '-c', body], 1,
-                       cwd=self.checkout_with_policy('optional'))
-        self.assertFalse(marker.exists())
-        shutil.rmtree(self.root / 'checkout')
-        self.configured()
-        self.run_child('ship configured, verifier fails', ['bash', '-e', '-c', body], 1)
-        self.assertEqual(marker.read_text(), 'called')
-        if PWSH:
-            unsigned = self.root / 'in/TakeoffPal-Setup.exe'
-            unsigned.parent.mkdir()
-            unsigned.write_bytes(b'unsigned installer fixture')
-            runner = self.root / 'gate-runner.ps1'
-            runner.write_text(self.certificate_stub().replace(
-                "-like 'unsigned*'", "-like '*'") + '''
-$helper = $args[2]
-$helperArgs = $args[3..($args.Count - 1)]
-& $helper @helperArgs
-exit $LASTEXITCODE
-''')
-            self.env['T370_REAL_PWSH'] = PWSH
-            self.env['T370_GATE_RUNNER'] = str(runner)
-            stub.write_text('#!/bin/sh\nexec "$T370_REAL_PWSH" -NoLogo -NoProfile '
-                            '-File "$T370_GATE_RUNNER" "$@"\n')
-            failed = self.run_child('ship gate and actual helper, mocked NotSigned',
-                                    ['bash', '-e', '-c', body], 1)
-            self.assertIn('NotSigned', failed.stdout + failed.stderr)
+        self.env['T370_MARKER'] = str(self.root / 'verified-with')
+        return body
+
+    def gate(self, body, label, expected, windows, pins=None, status='NotSigned', crlf=False):
+        marker = self.root / 'verified-with'
+        marker.unlink(missing_ok=True)
+        self.env['T370_STATUS'] = status
+        self.env.pop('T370_CR', None)
+        if crlf:
+            # Windows: native Python and pwsh output reach Git Bash with CRLF, and $(...) keeps the CR.
+            wrapper = self.root / 'python-crlf'
+            wrapper.write_text(f'#!/bin/sh\n"{sys.executable}" "$@" | sed "s/$/\\r/"\n')
+            wrapper.chmod(0o755)
+            self.env['PYTHON'] = str(wrapper)
+            self.env['T370_CR'] = '\r'
+        else:
+            self.env['PYTHON'] = sys.executable
+        self.run_child(label, ['bash', '-e', '-o', 'pipefail', '-c', body], expected,
+                       cwd=self.checkout_with_policy(windows, pins))
+        return marker.read_text() if marker.exists() else None
+
+    def test_ship_gate_follows_policy_and_signature_not_secrets(self):
+        body = self.ship_gate()
+        pin = 'A' * 40
+        for crlf in (False, True):
+            tag = ' (CRLF shell)' if crlf else ''
+            self.assertIsNone(self.gate(body, 'optional, unsigned: allowed' + tag, 0, 'optional', crlf=crlf))
+            # Required: verified (and here refused) even though no signing value exists anywhere.
+            seen = self.gate(body, 'required, unsigned: refused' + tag, 1, 'required', [pin], crlf=crlf)
+            self.assertEqual(seen, f'TakeoffPal LLC|{pin}', 'expected publisher/pins reach the verifier without a CR')
+            self.assertEqual(self.gate(body, 'optional, but signed: must verify' + tag, 1, 'optional',
+                                       status='Valid', crlf=crlf), 'TakeoffPal LLC|')
+            self.gate(body, 'optional, bad signature: must verify' + tag, 1, 'optional', status='HashMismatch',
+                      crlf=crlf)
+            self.env['T370_VERIFY_EXIT'] = '0'
+            self.gate(body, 'required, verifier passes' + tag, 0, 'required', [pin], status='Valid', crlf=crlf)
+            self.env.pop('T370_VERIFY_EXIT')
+        self.gate(body, 'required without a pin: policy refused', 1, 'required')
+        self.gate(body, 'unknown policy value refused', 1, 'Required', [pin])
 
     @unittest.skipUnless(MAKENSIS, 'set T370_MAKENSIS to run the NSIS regressions')
     def test_nsis_script_directory_and_uninstaller_hook_exit(self):
@@ -332,6 +401,15 @@ exit "${T370_TOOL_EXIT:-0}"
         self.env['T370_SUBJECT'] = 'CN="TakeoffPal, LLC", O="TakeoffPal, LLC", C=US'
         self.env['EXPECTED_PUBLISHER'] = 'TakeoffPal, LLC'
         self.ps(call, 'a quoted CN with a comma matches exactly')
+        self.env['T370_SUBJECT'] = 'CN=TakeoffPal LLC, O=TakeoffPal LLC, C=US'
+        for bad in ('', 'TakeoffPal LLC\r', ' TakeoffPal LLC'):
+            self.env['EXPECTED_PUBLISHER'] = bad
+            self.ps(call, f'expected publisher {bad!r} refused', 1)
+        self.env['EXPECTED_PUBLISHER'] = 'TakeoffPal LLC'
+        self.env['EXPECTED_THUMBPRINTS'] = 'B' * 40 + ',' + 'C' * 40
+        self.ps(call, 'right name, certificate not pinned: refused', 1)
+        self.env['EXPECTED_THUMBPRINTS'] = 'B' * 40 + ',FIXTURE'
+        self.ps(call, 'right name and a pinned certificate')
 
     @unittest.skipUnless(PWSH, 'set T370_PWSH to run mocked PowerShell control flow')
     def test_inner_loop_checks_every_signing_extension_and_rejects_empty(self):
@@ -346,8 +424,8 @@ exit "${T370_TOOL_EXIT:-0}"
         (build / 'unsigned.txt').write_bytes(b'not a signing target')
         (build / 'directory.dll').mkdir()
         self.env['BUILD'] = str(build)
-        body = step(SIGN, 'sign', 'Refresh build-manifest hashes and install NSIS')['run']
-        loop = body[body.index('$exts ='):body.index('choco install')]
+        body = step(SIGN, 'sign', 'Verify every inner PE file')['run']
+        loop = body[body.index('$exts ='):]
         marker = self.root / 'verified'
         self.env['T370_VERIFIED'] = str(marker)
         prefix = self.certificate_stub().replace(

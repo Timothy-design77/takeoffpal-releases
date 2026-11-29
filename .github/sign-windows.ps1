@@ -49,17 +49,26 @@ function Verify-One {
     $subject = $sig.SignerCertificate.Subject
     $issuer = $sig.SignerCertificate.Issuer
     $thumb = $sig.SignerCertificate.Thumbprint
-    # EXPECTED_PUBLISHER (signing-policy.json's signer): the certificate's CN must be exactly that legal name, so a
-    # personal or anyone else's valid certificate is refused.
-    if ($env:EXPECTED_PUBLISHER) {
-        $cn = $null
-        if ($subject -match '(?:^|,\s*)CN=(?:"(?<q>[^"]*)"|(?<p>[^,]*))') {
-            $cn = if ($Matches['q']) { $Matches['q'] } else { $Matches['p'].Trim() }
-        }
-        if ($cn -cne $env:EXPECTED_PUBLISHER) {
-            Write-Error ("{0} is signed by '{1}', not '{2}'" -f (Split-Path $Path -Leaf), $cn, $env:EXPECTED_PUBLISHER)
-            exit 1
-        }
+    # EXPECTED_PUBLISHER (signing-policy.json's signer) is required: the certificate's CN must be exactly that legal
+    # name, so a personal or anyone else's valid certificate is refused. EXPECTED_THUMBPRINTS (the policy's approved
+    # certificates, comma-separated), when set, must contain this certificate: a matching name alone identifies a name.
+    $expected = $env:EXPECTED_PUBLISHER
+    if (-not $expected -or $expected -ne $expected.Trim() -or $expected -match '[\r\n\t]') {
+        Write-Error "EXPECTED_PUBLISHER is missing or has stray whitespace"
+        exit 1
+    }
+    $cn = $null
+    if ($subject -match '(?:^|,\s*)CN=(?:"(?<q>[^"]*)"|(?<p>[^,]*))') {
+        $cn = if ($Matches['q']) { $Matches['q'] } else { $Matches['p'].Trim() }
+    }
+    if ($cn -cne $expected) {
+        Write-Error ("{0} is signed by '{1}', not '{2}'" -f (Split-Path $Path -Leaf), $cn, $expected)
+        exit 1
+    }
+    $pins = @(($env:EXPECTED_THUMBPRINTS -replace '\s', '') -split ',' | Where-Object { $_ })
+    if ($pins.Count -gt 0 -and $pins -notcontains ([string]$thumb).ToUpperInvariant()) {
+        Write-Error ("{0} is signed by a certificate that is not pinned in signing-policy.json" -f (Split-Path $Path -Leaf))
+        exit 1
     }
     Write-Host ("OK {0}" -f (Split-Path $Path -Leaf))
     Write-Host ("  subject: {0}" -f $subject)
