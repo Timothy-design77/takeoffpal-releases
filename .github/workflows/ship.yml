@@ -110,32 +110,51 @@ jobs:
             "$INSTALLER" "$RUNNER_TEMP/candidate/candidate.json"
           mkdir -p "$RUNNER_TEMP/verified"
 
-      - name: When latest.json names mac, the DMG must be signed and stapled
+      - name: When the policy requires it or the DMG carries any signature, it must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
         run: |
-          set -eu
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
-          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
-          import json, sys
-          from pathlib import Path
-          folder, repo, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-          note = json.loads((folder / "latest.json").read_text())
-          mac = note.get("mac")
-          if not mac:
-              print("latest.json has no mac key; unsigned Mac DMG is allowed")
-              (folder / "need-sign").write_text("0\n")
-              raise SystemExit(0)
-          url = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
-          assert mac["url"].lower() == url.lower(), f"latest.json mac url {mac['url']!r} is not {url}"
-          sha = (folder / "TakeoffPal-Mac-arm64.dmg.sha256").read_text().split()[0]
-          assert mac["sha256"].lower() == sha.lower(), f"latest.json mac sha256 {mac['sha256']!r} is not {sha}"
-          (folder / "need-sign").write_text("1\n")
-          EOF
-          if [ "$(cat "$RUNNER_TEMP/note/need-sign")" = 1 ]; then
-            codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-            spctl -a -vvv --type open --context context:primary-signature "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-            xcrun stapler validate "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
+          set -euo pipefail
+          policy() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+            .github/signing-policy.json "$1" | tr -d '\r'; }
+          rule="$(policy mac)" signer="$(policy signer)" team="$(policy apple_team_id)"
+          case "$rule" in required|optional) ;; *) echo "::error::signing-policy.json mac is '$rule'"; exit 1 ;; esac
+          [ -n "$signer" ] || { echo "::error::signing-policy.json has no signer"; exit 1; }
+          dmg="$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
+          mkdir -p "$RUNNER_TEMP/verified"
+          signed=0
+          if codesign -dv "$dmg" > /dev/null 2>&1; then signed=1; fi
+          # The policy and the file decide, never the note or which secrets exist (publish refuses a mac note entry
+          # unless this leg recorded a verified signed DMG). An unsigned DMG ships only under "optional" AND an
+          # unsigned_exceptions entry for this exact tag and file.
+          if [ "$signed" = 0 ] && [ "$rule" = optional ] && \
+              python3 -I .github/windows-sign-tools.py exception TakeoffPal-Mac-arm64.dmg "$TAG" "$dmg"; then
+            echo 0 > "$RUNNER_TEMP/verified/TakeoffPal-Mac-arm64.dmg.signed"
+            exit 0
           fi
+          [ -n "$team" ] || { echo "::error::signing-policy.json has no apple_team_id; record the LLC's Team ID first"; exit 1; }
+          want="Developer ID Application: $signer ($team)"
+          authority() {
+            codesign -dvv "$1" 2>&1 | grep -qxF "Authority=$want" || { echo "::error::$1 is not signed by $want"; exit 1; }
+          }
+          notarized() {  # Gatekeeper must accept it as notarized Developer ID code, not just signed code.
+            local out
+            out="$(spctl -a -vvv "$@" 2>&1)" || { echo "$out"; echo "::error::Gatekeeper rejects $*"; exit 1; }
+            echo "$out"
+            grep -q 'source=Notarized Developer ID' <<< "$out" || { echo "::error::$* is not notarized"; exit 1; }
+          }
+          xcrun stapler validate "$dmg"
+          codesign --verify --deep --strict --verbose=2 "$dmg"
+          authority "$dmg"
+          notarized -t open --context context:primary-signature "$dmg"
+          mount="$RUNNER_TEMP/ship-mount"
+          mkdir -p "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" > /dev/null
+          trap 'hdiutil detach "$mount" > /dev/null 2>&1 || true' EXIT
+          codesign --verify --deep --strict --verbose=2 "$mount/TakeoffPal.app"
+          authority "$mount/TakeoffPal.app"
+          notarized -t exec "$mount/TakeoffPal.app"
+          echo 1 > "$RUNNER_TEMP/verified/TakeoffPal-Mac-arm64.dmg.signed"
+          echo "DMG and app: $want, notarized and stapled"
       - name: When signing-policy.json requires it or Setup.exe carries any signature, it must be the LLC's
         if: runner.os == 'Windows'
         run: |

@@ -4,5 +4,6 @@
   "windows_thumbprints": [],
   "unsigned_exceptions": [],
   "mac": "optional",
+  "apple_team_id": "",
   "signer": "TakeoffPal LLC"
 }

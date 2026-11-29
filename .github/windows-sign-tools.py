@@ -92,6 +92,11 @@ def load_policy() -> dict:
         die("signing-policy.json windows_thumbprints must be a list of 40-character uppercase SHA-1 thumbprints")
     if policy["windows"] == "required" and not pins:
         die("signing-policy.json requires Windows signing but pins no certificate thumbprint")
+    team = policy.get("apple_team_id", "")
+    if not isinstance(team, str) or (team and not re.fullmatch(r"[A-Z0-9]{10}", team)):
+        die("signing-policy.json apple_team_id must be empty or a 10-character Team ID")
+    if policy["mac"] == "required" and not team:
+        die("signing-policy.json requires Mac signing but pins no Apple Team ID")
     exceptions = policy.get("unsigned_exceptions")
     if not isinstance(exceptions, list):
         die("signing-policy.json unsigned_exceptions must be a list")
