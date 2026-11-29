@@ -1,0 +1,340 @@
+name: Windows sign
+# Signs a draft's TakeoffPal-Setup.exe in TakeoffPal LLC's name and replaces it on the same draft. Never publishes:
+# ship.yml is the only path to Latest.
+# - Only the reviewed build is signed: the draft's Setup.exe must match the approved SHA-256 given at dispatch, be
+#   unsigned, and unpack to a build whose manifest names the tag's -<commit8>, which must be on combo/v5.2.0.
+# - The draft must not hold latest.json yet: the note is written from the signed files afterwards.
+# - Signing runs in the `signing` environment (main only; Tim approves each run there). Credentials reach only the
+#   steps that use them; preflight and tool installs see none. The `source` job reads Estimator's ship/windows at the
+#   tag's commit with the `ship` environment's deploy key and holds no signing credential.
+# - No signer set up: the job succeeds and the unsigned installer stays. Some values only: the job fails.
+# - Restart after a failure: nothing on the draft changes until the final upload, so rerun as is; after an upload,
+#   re-upload the pristine unsigned Setup.exe and its .sha256 first (a signed one no longer matches the approved digest).
+# All asset-changing workflows share the `release-assets` lock with ship.yml.
+run-name: Windows sign ${{ inputs.tag }} Setup ${{ inputs.setup_sha256 }} (workflow ${{ github.sha }})
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release holding the unsigned TakeoffPal-Setup.exe and its .sha256 (v<version>-<commit8>)
+        required: true
+      setup_sha256:
+        description: SHA-256 of the reviewed unsigned TakeoffPal-Setup.exe
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-assets
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    # Before Tim's approval gate, with no credentials: the draft holds the approved, unsigned-candidate Setup.exe and no
+    # note, so the run waiting for his approval has already been checked. The signing job checks all of it again.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # only to read the draft release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      SETUP_SHA256: ${{ inputs.setup_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: The draft holds the approved Setup.exe and no update note
+        run: |
+          set -euo pipefail
+          python3 -I .github/windows-sign-tools.py commit-from-tag "$TAG" > /dev/null
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | join(" ")')"
+          case " $assets " in *" latest.json "*|*" latest.json.sig "*) echo "::error::the draft already holds latest.json"; exit 1 ;; esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Setup.exe -p TakeoffPal-Setup.exe.sha256 -D "$RUNNER_TEMP/in"
+          python3 -I .github/windows-sign-tools.py check-sha "$RUNNER_TEMP/in/TakeoffPal-Setup.exe" "$SETUP_SHA256"
+          echo "### Checked candidate: $TAG, Setup.exe $SETUP_SHA256, workflow $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  source:
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ship  # main only; holds ESTIMATOR_DEPLOY_KEY. No signing credential lives here.
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Estimator's ship/windows at the draft's own commit
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -eu
+          commit="$(python3 -I .github/windows-sign-tools.py commit-from-tag "$TAG" | tr -d '\r')"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+          rm "$RUNNER_TEMP/estimator-key"
+          cd "$RUNNER_TEMP/estimator"
+          full="$(git rev-parse --verify --quiet "$commit^{commit}")" || { echo "::error::Estimator has no commit $commit"; exit 1; }
+          git merge-base --is-ancestor "$full" origin/combo/v5.2.0 || { echo "::error::$commit is not on combo/v5.2.0"; exit 1; }
+          mkdir "$RUNNER_TEMP/nsis"
+          for f in $(git ls-tree --name-only "$full" ship/windows/); do  # plain names, no spaces (Estimator's own files)
+            git show "$full:$f" > "$RUNNER_TEMP/nsis/${f##*/}"
+          done
+          test -f "$RUNNER_TEMP/nsis/Estimator.nsi"
+          echo "$full" > "$RUNNER_TEMP/nsis/SOURCE_COMMIT"
+          echo "ship/windows from Estimator $full"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: estimator-ship-windows
+          path: ${{ runner.temp }}/nsis
+          retention-days: 1
+
+  sign:
+    needs: [candidate, source]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: signing  # main only, Tim approves each run; the Azure federated credential trusts this subject
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Preflight - the approved, unsigned Setup.exe and no update note yet
+        shell: bash
+        env:
+          SETUP_SHA256: ${{ inputs.setup_sha256 }}
+        run: |
+          set -euo pipefail
+          publisher="$(python .github/windows-sign-tools.py policy signer | tr -d '\r')"
+          pins="$(python .github/windows-sign-tools.py policy thumbprints | tr -d '\r')"
+          [ -n "$publisher" ] || { echo "::error::no signer in signing-policy.json"; exit 1; }
+          { echo "EXPECTED_PUBLISHER=$publisher"; echo "EXPECTED_THUMBPRINTS=$pins"; } >> "$GITHUB_ENV"
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | join(" ")')"
+          case " $assets " in
+            *" latest.json "*|*" latest.json.sig "*)
+              echo "::error::The draft already holds latest.json; sign first, then write the note from the signed files."
+              exit 1 ;;
+          esac
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Setup.exe -p TakeoffPal-Setup.exe.sha256 -D "$RUNNER_TEMP/in"
+          python .github/windows-sign-tools.py check-sha "$RUNNER_TEMP/in/TakeoffPal-Setup.exe" "$SETUP_SHA256"
+          status="$(pwsh -NoProfile -Command "(Get-AuthenticodeSignature -LiteralPath '$RUNNER_TEMP/in/TakeoffPal-Setup.exe').Status" | tr -d '\r')"
+          [ "$status" = NotSigned ] || { echo "::error::Setup.exe on the draft is not pristine (Authenticode: $status)"; exit 1; }
+
+      - name: Skip signing when Azure values are absent
+        id: ready
+        shell: bash
+        env:  # presence flags only, never the values
+          HAS_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
+          HAS_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
+          HAS_AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }}
+          HAS_AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT != '' }}
+          HAS_AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE != '' }}
+          HAS_AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != '' }}
+        run: |
+          set +e
+          python .github/windows-sign-tools.py ready
+          status=$?
+          set -e
+          if [ "$status" -eq 2 ]; then
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          echo "sign=true" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack the installer and match its build to the tag
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $extract = Join-Path $env:RUNNER_TEMP 'extract'
+          & "$env:GITHUB_WORKSPACE\.github\sign-windows.ps1" extract (Join-Path $env:RUNNER_TEMP 'in\TakeoffPal-Setup.exe') $extract
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $build = (python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" find-build $extract | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commit = (python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" commit-from-tag $env:TAG | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" manifest-commit $build $commit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "BUILD=$build" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "build folder ready"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.ready.outputs.sign == 'true'
+        with:
+          name: estimator-ship-windows
+          path: ${{ runner.temp }}/nsis
+
+      - name: Estimator's NSIS files are from the same commit as the build
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $nsis = Join-Path $env:RUNNER_TEMP 'nsis'
+          $source = (Get-Content -LiteralPath (Join-Path $nsis 'SOURCE_COMMIT') -Raw).Trim()
+          $manifest = Get-Content -LiteralPath (Join-Path $env:BUILD 'build-manifest.json') -Raw | ConvertFrom-Json
+          if ($source -ne $manifest.source_commit) { Write-Error 'ship/windows and the build come from different commits'; exit 1 }
+          "NSIS_DIR=$nsis" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install NSIS (before any credential is present)
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Azure login
+        if: steps.ready.outputs.sign == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign inner PE files
+        if: steps.ready.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files-folder: ${{ env.BUILD }}
+          files-folder-filter: exe,dll,pyd,sys,ocx,cpl,scr,efi
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Takeoff Pal
+          description-url: https://takeoffpal.com
+          timeout: 900
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Refresh build-manifest hashes
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" update-manifest $env:BUILD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify every inner PE file
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $exts = @('.exe', '.dll', '.pyd', '.sys', '.ocx', '.cpl', '.scr', '.efi')
+          $files = Get-ChildItem -LiteralPath $env:BUILD -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $exts -contains $_.Extension.ToLower() }
+          if (-not $files) {
+            Write-Error "no PE files found to verify after signing"
+            exit 1
+          }
+          foreach ($file in $files) {
+            & "$env:GITHUB_WORKSPACE\.github\sign-windows.ps1" verify $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Rebuild the installer and sign the uninstaller
+        if: steps.ready.outputs.sign == 'true'
+        shell: pwsh
+        env:
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+        run: |
+          $version = (python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" version-from-tag $env:TAG | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nsisDir = $env:NSIS_DIR
+          $script = Join-Path $env:RUNNER_TEMP 'signed.nsi'
+          $hook = Join-Path $env:GITHUB_WORKSPACE '.github\windows\sign-one.ps1'
+          $original = Get-Content -LiteralPath (Join-Path $nsisDir 'Estimator.nsi') -Raw
+          $finalize = "!uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hook`" `"%1`"' = 0"
+          $utf8 = New-Object System.Text.UTF8Encoding $false
+          [IO.File]::WriteAllText($script, $original.TrimEnd() + "`r`n" + $finalize + "`r`n", $utf8)
+          $out = Join-Path $env:RUNNER_TEMP 'signed'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            $makensis = "${env:ProgramFiles}\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            Write-Error "makensis.exe not found after installing NSIS 3.11.0"
+            exit 1
+          }
+          Push-Location $nsisDir
+          try {
+            & $makensis /NOCD "/DBUILD=$env:BUILD" "/DVERSION=$version" "/DOUTDIR=$out" /DTESTER $script
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          $built = Join-Path $out "Estimator-Setup-$version.exe"
+          if (-not (Test-Path -LiteralPath $built)) {
+            Write-Error "makensis did not write the expected Setup.exe"
+            exit 1
+          }
+          $final = Join-Path $out 'TakeoffPal-Setup.exe'
+          Move-Item -LiteralPath $built -Destination $final
+          "SIGNED_SETUP=$final" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Sign Setup.exe
+        if: steps.ready.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+          files: ${{ env.SIGNED_SETUP }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Takeoff Pal
+          description-url: https://takeoffpal.com
+          timeout: 300
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify, then replace Setup.exe on the draft (still no note)
+        if: steps.ready.outputs.sign == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .github/windows-sign-tools.py write-sha "$SIGNED_SETUP"
+          pwsh -NoProfile -File .github/sign-windows.ps1 verify "$SIGNED_SETUP"
+          assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | join(" ")')"
+          case " $assets " in
+            *" TakeoffPal-Setup.exe "*) ;;
+            *) echo "::error::the draft changed while signing"; exit 1 ;;
+          esac
+          case " $assets " in
+            *" latest.json "*|*" latest.json.sig "*) echo "::error::a note appeared on the draft while signing"; exit 1 ;;
+          esac
+          cd "$(dirname "$SIGNED_SETUP")"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256
+          echo "Signed Setup.exe is on the draft: $(cut -d' ' -f1 TakeoffPal-Setup.exe.sha256)"
