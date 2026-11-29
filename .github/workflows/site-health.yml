@@ -2,7 +2,8 @@ name: Site health
 # Model-free live check of takeoffpal.com every 15 minutes. A failed run emails the repo owner at once (GitHub's
 # failed-workflow notice). It fails when takeoffpal.com/register, takeoffpal.com/download or the beta download page
 # (takeoffpal-beta.vercel.app/download) does not answer 200, when the beta page's three installer links do not
-# resolve, or when takeoffpal.com/api/accept does not keep a real acceptance (200). That acceptance is marked as this
+# resolve, when takeoffpal.com/api/accept does not keep a real acceptance (200), or when
+# takeoffpal.com/api/register?health=1 is not 200 (sign-up notices cannot be mailed: RESEND_API_KEY unset). That acceptance is marked as this
 # check: page /health-check, host github-actions-health-check. This repo is public, so the runs cost nothing.
 on:
   schedule:
@@ -60,9 +61,13 @@ jobs:
                   failed.append(f'{link} answered {status}')
           if len(set(links)) != 3:
               failed.append(f'{BETA} lists {len(set(links))} installer links, not 3')
-          found = re.search(r'data-accept="beta" data-versions="([^"]+)"', pages[BETA])
+          status, text = ask(SITE + '/api/register?health=1')
+          print(f'/api/register?health=1: {status}')
+          if status != 200 or text != '{"ok":true}':  # a page instead of this answer is a build without the notices
+              failed.append(f'/api/register?health=1 answered {status}: sign-up notices cannot be mailed')
+          found = re.search(r'data-accept="(?:beta|trial)" data-versions="([^"]+)"', pages[BETA])
           if not found:
-              failed.append(f'{BETA} has no beta acceptance box')
+              failed.append(f'{BETA} has no acceptance box')
           else:
               body = {'versions': json.loads(html.unescape(found.group(1))), 'page': '/health-check',
                       'host': 'github-actions-health-check'}
