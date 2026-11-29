@@ -1,0 +1,112 @@
+name: Release preflight
+run-name: Release preflight ${{ inputs.tag }}
+# Required before Ship (PIPELINES.md section 6 in Estimator): run it on a draft release before anyone starts Ship.
+# It checks out Estimator at the release's commit and requires: the commit is on combo/v5.2.0 (which merges only
+# after CI once its ruleset requires the checks); the legal guard in promotion mode (fingerprints, copies, versions,
+# dead links, and once the legal set is signed, Tim's signature); the customer-text guard over everything that ships;
+# the qualified-models list holds (and verifies, once QUALIFIED_MODELS_PUBLIC_KEY is set); and this repository's own
+# customer text. It never publishes, tags or edits the release; Ship stays the only way a build becomes Latest, started
+# by Tim. GitHub does not start workflows for draft-release events, so this is started by hand like Ship.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to check (v<version>-<commit8>)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preflight-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ship  # only for the read-only Estimator deploy key; nothing is published
+    permissions:
+      contents: write  # only to read a draft release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The draft and its commit
+        id: tag
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          [[ "$TAG" =~ ^v[0-9][^-]*(-[A-Za-z0-9.]+)?-([0-9a-f]{8})$ ]] || { echo "::error::$TAG is not v<version>-<commit8>"; exit 1; }
+          echo "commit8=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+      - name: Estimator, full history
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/trusted"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git -C "$RUNNER_TEMP/trusted" fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+          rm "$RUNNER_TEMP/estimator-key"
+      - name: The release commit is on combo/v5.2.0
+        id: commit
+        env:
+          COMMIT8: ${{ steps.tag.outputs.commit8 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/trusted"
+          full="$(git rev-parse --verify "$COMMIT8^{commit}")"
+          git merge-base --is-ancestor "$full" origin/combo/v5.2.0 || { echo "::error::$full is not on combo/v5.2.0"; exit 1; }
+          git worktree add -q --detach "$RUNNER_TEMP/candidate" "$full"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+      - name: Legal guard, promotion mode
+        id: legal
+        continue-on-error: true
+        run: |
+          if [ ! -f "$RUNNER_TEMP/trusted/tools/guard/legal_guard.py" ]; then echo "::error::combo/v5.2.0 has no legal guard yet"; exit 1; fi
+          python3 -I "$RUNNER_TEMP/trusted/tools/guard/legal_guard.py" --repo "$RUNNER_TEMP/candidate" --trusted "$RUNNER_TEMP/trusted" --promotion
+      - name: Customer text in everything that ships
+        id: text
+        continue-on-error: true
+        run: python3 -I "$RUNNER_TEMP/trusted/tools/guard/customer_text.py" --repo "$RUNNER_TEMP/candidate" --full
+      - name: Qualified models
+        id: models
+        continue-on-error: true
+        env:
+          PUBLIC_KEY: ${{ vars.QUALIFIED_MODELS_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/candidate"
+          if [ ! -f tools/qualify/gate.py ]; then echo "::error::this commit has no qualification gate"; exit 1; fi
+          python3 -I tools/qualify/gate.py check
+          if [ -n "$PUBLIC_KEY" ] && [ -f tools/qualify/qualified-models.json.sig ]; then
+            python3 -m pip install --quiet --disable-pip-version-check cryptography==50.0.1
+            python3 tools/qualify/sign.py verify "$PUBLIC_KEY"
+          fi
+      - name: This repository's customer text, and its copy of the guard
+        id: here
+        continue-on-error: true
+        run: |
+          status=0
+          for f in rules.py customer_text.py allowlist.json; do
+            cmp -s ".github/guard/$f" "$RUNNER_TEMP/trusted/tools/guard/$f" || { echo "::error::.github/guard/$f differs from Estimator tools/guard/$f"; status=1; }
+          done
+          python3 -I "$RUNNER_TEMP/trusted/tools/guard/customer_text.py" --repo . --full || status=1
+          exit "$status"
+      - name: Result
+        if: always()
+        env:
+          COMMIT: ${{ steps.commit.outputs.full }}
+          LEGAL: ${{ steps.legal.outcome }}
+          TEXT: ${{ steps.text.outcome }}
+          MODELS: ${{ steps.models.outcome }}
+          HERE: ${{ steps.here.outcome }}
+        run: |
+          echo "$TAG at ${COMMIT:-?}: legal $LEGAL; customer text $TEXT; qualified models $MODELS; this repository $HERE"
+          [ "$LEGAL" = success ] && [ "$TEXT" = success ] && [ "$MODELS" = success ] && [ "$HERE" = success ]

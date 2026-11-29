@@ -1,0 +1,26 @@
+name: Text guard
+# The customer-text guard (Estimator tools/guard, copied to .github/guard) on every PR: the download page, the tester
+# guide, installer and launcher strings this PR adds must not say "beta", give a trial length or a price, name a person
+# or a banned name, leave a placeholder or hold a secret. Text already here is reported by Release preflight.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  text:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Customer text this PR adds
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git show "$BASE:.github/guard/customer_text.py" > /dev/null 2>&1 || { echo "the base has no guard yet; using this PR's copy"; }
+          python3 -I .github/guard/customer_text.py --repo . --diff "$BASE" --head "$HEAD"
