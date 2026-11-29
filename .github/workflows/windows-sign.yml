@@ -1,6 +1,9 @@
 name: Windows sign
 # Signs a draft's TakeoffPal-Setup.exe in TakeoffPal LLC's name and replaces it on the same draft. Never publishes:
-# ship.yml is the only path to Latest.
+# ship.yml is the only path to Latest. Two signers, chosen by which secrets the `signing` environment holds (never both):
+# - Azure Artifact Signing (six AZURE_* values): every inner PE file, the uninstaller and Setup.exe.
+# - SSL.com eSigner, OV certificate (four ES_* secrets): the uninstaller and Setup.exe (each signature counts against
+#   the eSigner plan). Its output never reaches the log.
 # - Only the reviewed build is signed: the draft's Setup.exe must match the approved SHA-256 given at dispatch, be
 #   unsigned, and unpack to a build whose manifest names the tag's -<commit8>, which must be on combo/v5.2.0.
 # - The draft must not hold latest.json yet: the note is written from the signed files afterwards.
@@ -131,10 +134,14 @@ jobs:
           status="$(pwsh -NoProfile -Command "(Get-AuthenticodeSignature -LiteralPath '$RUNNER_TEMP/in/TakeoffPal-Setup.exe').Status" | tr -d '\r')"
           [ "$status" = NotSigned ] || { echo "::error::Setup.exe on the draft is not pristine (Authenticode: $status)"; exit 1; }
 
-      - name: Skip signing when Azure values are absent
+      - name: Skip signing when no signer is set up
         id: ready
         shell: bash
         env:  # presence flags only, never the values
+          HAS_ES_USERNAME: ${{ secrets.ES_USERNAME != '' }}
+          HAS_ES_PASSWORD: ${{ secrets.ES_PASSWORD != '' }}
+          HAS_ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID != '' }}
+          HAS_ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET != '' }}
           HAS_AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID != '' }}
           HAS_AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID != '' }}
           HAS_AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }}
@@ -142,10 +149,11 @@ jobs:
           HAS_AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE != '' }}
           HAS_AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != '' }}
         run: |
-          set +e
-          python .github/windows-sign-tools.py ready
+          set +e -o pipefail  # $? is ready's own exit code, not tr's
+          provider="$(python .github/windows-sign-tools.py ready | tr -d '\r')"
           status=$?
           set -e
+          echo "$provider"
           if [ "$status" -eq 2 ]; then
             echo "sign=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -153,7 +161,11 @@ jobs:
           if [ "$status" -ne 0 ]; then
             exit "$status"
           fi
+          provider="${provider##*provider=}"
+          case "$provider" in azure|esigner) ;; *) echo "::error::unknown signer '$provider'"; exit 1 ;; esac
           echo "sign=true" >> "$GITHUB_OUTPUT"
+          echo "provider=$provider" >> "$GITHUB_OUTPUT"
+          echo "SIGN_PROVIDER=$provider" >> "$GITHUB_ENV"
 
       - name: Unpack the installer and match its build to the tag
         if: steps.ready.outputs.sign == 'true'
@@ -194,8 +206,27 @@ jobs:
           choco install nsis --version=3.11.0 -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Install CodeSignTool (SSL.com's, pinned) for eSigner, before any credential is present
+        if: steps.ready.outputs.provider == 'esigner'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'cst'
+          gh release download v1.3.2 -R SSLcom/CodeSignTool -p CodeSignTool-v1.3.2-windows.zip -D $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = Join-Path $dir 'CodeSignTool-v1.3.2-windows.zip'
+          $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+          if ($sha -ne '4afc32e8b7f79bbe1de7e4e7049aaad4e0f754357613b9bbec0e3052f06fd36b') {
+            Write-Error "CodeSignTool zip has SHA-256 $sha, not the pinned one"; exit 1
+          }
+          $tool = Join-Path $dir 'tool'
+          Expand-Archive -LiteralPath $zip -DestinationPath $tool
+          if (-not (Test-Path -LiteralPath (Join-Path $tool 'jar\code_sign_tool-1.3.2.jar'))) { Write-Error 'jar missing'; exit 1 }
+          # The runner's current Java 17, not the 2019 JDK 11.0.2 inside the zip.
+          "CODESIGNTOOL_DIR=$tool" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CODESIGNTOOL_JAVA=$(Join-Path $env:JAVA_HOME_17_X64 'bin\java.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Azure login
-        if: steps.ready.outputs.sign == 'true'
+        if: steps.ready.outputs.provider == 'azure'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -203,7 +234,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign inner PE files
-        if: steps.ready.outputs.sign == 'true'
+        if: steps.ready.outputs.provider == 'azure'
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
@@ -237,7 +268,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify every inner PE file
-        if: steps.ready.outputs.sign == 'true'
+        if: steps.ready.outputs.provider == 'azure'
         shell: pwsh
         run: |
           $exts = @('.exe', '.dll', '.pyd', '.sys', '.ocx', '.cpl', '.scr', '.efi')
@@ -255,7 +286,11 @@ jobs:
       - name: Rebuild the installer and sign the uninstaller
         if: steps.ready.outputs.sign == 'true'
         shell: pwsh
-        env:
+        env:  # the NSIS hook signs the uninstaller with whichever signer was chosen
+          ES_USERNAME: ${{ steps.ready.outputs.provider == 'esigner' && secrets.ES_USERNAME || '' }}
+          ES_PASSWORD: ${{ steps.ready.outputs.provider == 'esigner' && secrets.ES_PASSWORD || '' }}
+          ES_CREDENTIAL_ID: ${{ steps.ready.outputs.provider == 'esigner' && secrets.ES_CREDENTIAL_ID || '' }}
+          ES_TOTP_SECRET: ${{ steps.ready.outputs.provider == 'esigner' && secrets.ES_TOTP_SECRET || '' }}
           AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
           AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
           AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
@@ -295,8 +330,20 @@ jobs:
           Move-Item -LiteralPath $built -Destination $final
           "SIGNED_SETUP=$final" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Sign Setup.exe (eSigner)
+        if: steps.ready.outputs.provider == 'esigner'
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\windows\esigner-sign.ps1" $env:SIGNED_SETUP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Sign Setup.exe
-        if: steps.ready.outputs.sign == 'true'
+        if: steps.ready.outputs.provider == 'azure'
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
         with:
           endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
