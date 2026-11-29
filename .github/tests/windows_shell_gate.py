@@ -7,6 +7,7 @@ Cases: the helper's output has no CR; the workflows' commit captures give exactl
 all, unsigned + optional passes and unsigned + required fails; a real timestamped Microsoft signature fails as
 TakeoffPal LLC, passes when the policy names Microsoft, and passes or fails on the certificate pin. Exit 0 = all pass.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -66,20 +67,22 @@ def unsigned_copy(source: Path, target: Path) -> None:
     target.write_bytes(bytes(data[:offset] if offset else data))
 
 
-def gate(label, expect_pass, windows, installer, pins=(), signer='TakeoffPal LLC'):
+def gate(label, expect_pass, windows, installer, pins=(), signer='TakeoffPal LLC', exception=False):
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         shutil.copytree(REPO / '.github', tmp / 'checkout/.github')
         policy = tmp / 'checkout/.github/signing-policy.json'
         data = json.loads(policy.read_text())
-        data.update(windows=windows, windows_thumbprints=list(pins), signer=signer)
-        policy.write_text(json.dumps(data))
         (tmp / 'in').mkdir()
         if installer is None:
             unsigned_copy(signed, tmp / 'in/TakeoffPal-Setup.exe')
         else:
             shutil.copyfile(installer, tmp / 'in/TakeoffPal-Setup.exe')
-        env = {**os.environ, 'PYTHON': sys.executable, 'RUNNER_TEMP': str(tmp)}
+        approved = hashlib.sha256((tmp / 'in/TakeoffPal-Setup.exe').read_bytes()).hexdigest()
+        exceptions = [{'tag': 'v5.2.0-9212fa1f', 'TakeoffPal-Setup.exe': approved}] if exception else []
+        data.update(windows=windows, windows_thumbprints=list(pins), signer=signer, unsigned_exceptions=exceptions)
+        policy.write_text(json.dumps(data))
+        env = {**os.environ, 'PYTHON': sys.executable, 'RUNNER_TEMP': str(tmp), 'TAG': 'v5.2.0-9212fa1f'}
         for name in [n for n in env if n.startswith(('AZURE_', 'HAS_', 'ES_', 'EXPECTED_'))]:
             env.pop(name)
         result = run(BASH, '-e', '-o', 'pipefail', '-c', body, cwd=tmp / 'checkout', env=env)
@@ -92,7 +95,8 @@ with tempfile.TemporaryDirectory() as probe:
     status = run('pwsh', '-NoProfile', '-Command',
                  f"(Get-AuthenticodeSignature -LiteralPath '{stripped}').Status").stdout.decode().strip()
     check(f'the stripped copy reads as NotSigned ({status})', status == 'NotSigned')
-gate('no values, unsigned, optional: allowed', True, 'optional', None)
+gate('no values, unsigned, optional, Tim\'s exact exception: allowed', True, 'optional', None, exception=True)
+gate('no values, unsigned, optional, no exception: refused', False, 'optional', None)
 gate('no values, unsigned, required: refused', False, 'required', None, ['A' * 40])
 gate('Microsoft-signed file as TakeoffPal LLC: refused', False, 'optional', signed)
 gate('Microsoft-signed file, policy names Microsoft: allowed', True, 'optional', signed,

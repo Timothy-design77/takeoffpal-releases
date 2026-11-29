@@ -76,7 +76,7 @@ class ReviewFixtures(unittest.TestCase):
         self.env.update({'HAS_' + name: 'true' for name in REQUIRED})
         self.env.update({name: 'fixture-present' for name in REQUIRED if name.startswith('AZURE_ARTIFACT_SIGNING_')})
 
-    def checkout_with_policy(self, windows, pins=None, signer=None):
+    def checkout_with_policy(self, windows, pins=None, signer=None, exceptions=None):
         """A copy of the checkout's .github with signing-policy.json's windows rule set to `windows`."""
         copy = self.root / 'checkout'
         if copy.exists():
@@ -89,6 +89,8 @@ class ReviewFixtures(unittest.TestCase):
             data['windows_thumbprints'] = pins
         if signer is not None:
             data['signer'] = signer
+        if exceptions is not None:
+            data['unsigned_exceptions'] = exceptions
         policy.write_text(json.dumps(data))
         return copy
 
@@ -108,6 +110,19 @@ class ReviewFixtures(unittest.TestCase):
         self.cli('ready', expected=2)
         self.configured()
         self.cli('ready')
+
+    def test_ship_binds_one_candidate(self):
+        jobs = SHIP['jobs']
+        self.assertEqual(jobs['check']['needs'], 'candidate')
+        self.assertEqual(jobs['publish']['needs'], 'check')
+        candidate = json.dumps(jobs['candidate'])
+        for piece in ('release-check.py freeze', 'release-check.py preflight', 'gh run download', '$GITHUB_SHA'):
+            self.assertIn(piece, candidate)
+        publish = json.dumps(jobs['publish'])
+        self.assertNotIn('|| true', publish)
+        self.assertEqual(publish.count('release-check.py digests'), 2)
+        self.assertIn('candidate.json', json.dumps(jobs['check']))
+        self.assertIn('preflight_run_id', SHIP['on']['workflow_dispatch']['inputs'] if 'on' in SHIP else SHIP[True]['workflow_dispatch']['inputs'])
 
     def test_policy_is_validated_strictly(self):
         pin = 'A' * 40
@@ -235,6 +250,11 @@ class ReviewFixtures(unittest.TestCase):
             self.assertNotIn('secrets.', json.dumps(s), s.get('name'))
         self.assertNotIn('secrets.', json.dumps(SIGN['jobs']['source']).replace('secrets.ESTIMATOR_DEPLOY_KEY', ''))
         self.assertNotEqual(SIGN['jobs']['source']['environment'], 'signing')
+        # The candidate is checked before the approval gate, with no environment and no credential.
+        self.assertNotIn('environment', SIGN['jobs']['candidate'])
+        self.assertNotIn('secrets.', json.dumps(SIGN['jobs']['candidate']))
+        self.assertEqual(set(SIGN['jobs']['sign']['needs']), {'candidate', 'source'})
+        self.assertIn('${{ inputs.setup_sha256 }}', SIGN['run-name'])
 
     def ship_gate(self):
         """The Ship Windows gate's own bash, with pwsh stubbed: -Command answers the Authenticode status
@@ -253,42 +273,60 @@ class ReviewFixtures(unittest.TestCase):
         self.env['T370_MARKER'] = str(self.root / 'verified-with')
         return body
 
-    def gate(self, body, label, expected, windows, pins=None, status='NotSigned', crlf=False):
+    def gate(self, body, label, expected, windows, pins=None, status='NotSigned', crlf=False, exceptions=None):
         marker = self.root / 'verified-with'
         marker.unlink(missing_ok=True)
+        (self.root / 'in').mkdir(exist_ok=True)
+        (self.root / 'in/TakeoffPal-Setup.exe').write_bytes(b'the unsigned installer Tim approved')
+        self.env['TAG'] = 'v5.2.0-9212fa1f'
+        (self.root / 'verified').mkdir(exist_ok=True)
+        (self.root / 'verified/TakeoffPal-Setup.exe.signed').unlink(missing_ok=True)
         self.env['T370_STATUS'] = status
         self.env.pop('T370_CR', None)
         if crlf:
             # Windows: native Python and pwsh output reach Git Bash with CRLF, and $(...) keeps the CR.
             wrapper = self.root / 'python-crlf'
-            wrapper.write_text(f'#!/bin/sh\n"{sys.executable}" "$@" | sed "s/$/\\r/"\n')
+            wrapper.write_text(f'#!/bin/bash\nset -o pipefail\n"{sys.executable}" "$@" | sed "s/$/\\r/"\n')
             wrapper.chmod(0o755)
             self.env['PYTHON'] = str(wrapper)
             self.env['T370_CR'] = '\r'
         else:
             self.env['PYTHON'] = sys.executable
         self.run_child(label, ['bash', '-e', '-o', 'pipefail', '-c', body], expected,
-                       cwd=self.checkout_with_policy(windows, pins))
+                       cwd=self.checkout_with_policy(windows, pins, exceptions=exceptions))
         return marker.read_text() if marker.exists() else None
 
     def test_ship_gate_follows_policy_and_signature_not_secrets(self):
         body = self.ship_gate()
         pin = 'A' * 40
+        approved = hashlib.sha256(b'the unsigned installer Tim approved').hexdigest()
+        exact = [{'tag': 'v5.2.0-9212fa1f', 'TakeoffPal-Setup.exe': approved}]
         for crlf in (False, True):
             tag = ' (CRLF shell)' if crlf else ''
-            self.assertIsNone(self.gate(body, 'optional, unsigned: allowed' + tag, 0, 'optional', crlf=crlf))
-            # Required: verified (and here refused) even though no signing value exists anywhere.
-            seen = self.gate(body, 'required, unsigned: refused' + tag, 1, 'required', [pin], crlf=crlf)
+            self.assertIsNone(self.gate(body, 'optional, unsigned, exact exception: allowed' + tag, 0, 'optional',
+                                        crlf=crlf, exceptions=exact))
+            self.assertEqual((self.root / 'verified/TakeoffPal-Setup.exe.signed').read_text().strip(), '0')
+            # Without Tim's exception for this exact tag and file, "optional" no longer lets an unsigned build out.
+            self.gate(body, 'optional, unsigned, no exception: refused' + tag, 1, 'optional', crlf=crlf)
+            self.gate(body, 'exception for another tag: refused' + tag, 1, 'optional', crlf=crlf,
+                      exceptions=[{**exact[0], 'tag': 'v5.2.0-b8d77e98'}])
+            self.gate(body, 'exception for other bytes: refused' + tag, 1, 'optional', crlf=crlf,
+                      exceptions=[{**exact[0], 'TakeoffPal-Setup.exe': 'f' * 64}])
+            # Required: verified (and here refused) even with an exception and no signing value anywhere.
+            seen = self.gate(body, 'required, unsigned: refused' + tag, 1, 'required', [pin], crlf=crlf,
+                             exceptions=exact)
             self.assertEqual(seen, f'TakeoffPal LLC|{pin}', 'expected publisher/pins reach the verifier without a CR')
             self.assertEqual(self.gate(body, 'optional, but signed: must verify' + tag, 1, 'optional',
-                                       status='Valid', crlf=crlf), 'TakeoffPal LLC|')
-            self.gate(body, 'optional, bad signature: must verify' + tag, 1, 'optional', status='HashMismatch',
-                      crlf=crlf)
+                                       status='Valid', crlf=crlf, exceptions=exact), 'TakeoffPal LLC|')
+            self.gate(body, 'bad signature: must verify' + tag, 1, 'optional', status='HashMismatch', crlf=crlf,
+                      exceptions=exact)
             self.env['T370_VERIFY_EXIT'] = '0'
             self.gate(body, 'required, verifier passes' + tag, 0, 'required', [pin], status='Valid', crlf=crlf)
+            self.assertEqual((self.root / 'verified/TakeoffPal-Setup.exe.signed').read_text().strip(), '1')
             self.env.pop('T370_VERIFY_EXIT')
         self.gate(body, 'required without a pin: policy refused', 1, 'required')
         self.gate(body, 'unknown policy value refused', 1, 'Required', [pin])
+        self.gate(body, 'malformed exception refused', 1, 'optional', exceptions=[{'tag': 'v5.2.0-9212fa1f'}])
 
     @unittest.skipUnless(MAKENSIS, 'set T370_MAKENSIS to run the NSIS regressions')
     def test_nsis_script_directory_and_uninstaller_hook_exit(self):

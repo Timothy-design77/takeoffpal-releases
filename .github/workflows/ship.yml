@@ -4,11 +4,21 @@ name: Ship
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
 # built-in library, save a job and reopen it. Only then does this push the release tag (a tag ruleset lets only the ship
 # environment's deploy key create tags) and publish the draft as Latest (published releases are immutable).
+# One frozen candidate: the `candidate` job records GitHub's SHA-256 of all eight draft assets (installers, their
+# .sha256 files, latest.json and its .sig) and binds the L14 release preflight run named at dispatch (same workflow
+# file, main, this same releases commit, success, for this tag, the full Estimator commit, these installer digests).
+# Every later check uses those bytes; publish refuses any asset that differs, re-reads GitHub's digests right before
+# publishing, and requires the update note to be signed by the trusted update key over exactly these installers and that
+# full commit. Any change or interruption means a new Ship run on a new candidate. See .github/RELEASE-CONTRACT.md.
+run-name: Ship ${{ inputs.tag }} (preflight run ${{ inputs.preflight_run_id }})
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Draft release to check and publish (v<version>-<commit8>)
+        required: true
+      preflight_run_id:
+        description: ID of the passing release-preflight run for this tag, made after signing from this same main commit
         required: true
 
 permissions:
@@ -24,7 +34,38 @@ env:
   TAG: ${{ inputs.tag }}
 
 jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # only to read the draft release
+      actions: read    # to read the preflight run and its result
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Freeze the candidate and bind the release preflight
+        env:
+          PREFLIGHT_RUN: ${{ inputs.preflight_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/candidate"
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/release.json"
+          python3 -I .github/release-check.py freeze "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/candidate/candidate.json"
+          case "$PREFLIGHT_RUN" in ''|*[!0-9]*) echo "::error::preflight_run_id must be a run number"; exit 1 ;; esac
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREFLIGHT_RUN" > "$RUNNER_TEMP/preflight-run.json"
+          gh run download "$PREFLIGHT_RUN" -R "$GITHUB_REPOSITORY" -n release-preflight -D "$RUNNER_TEMP/preflight"
+          cp "$RUNNER_TEMP/preflight/preflight-result.json" "$RUNNER_TEMP/candidate/"
+          python3 -I .github/release-check.py preflight "$RUNNER_TEMP/preflight-run.json" \
+            "$RUNNER_TEMP/candidate/preflight-result.json" "$RUNNER_TEMP/candidate/candidate.json" "$TAG" "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate/
+          retention-days: 30
+
   check:
+    needs: candidate
     strategy:
       fail-fast: false
       matrix:
@@ -43,7 +84,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -54,12 +95,20 @@ jobs:
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '24.19.0'
-      - name: Download the installer from the draft
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: Download the installer from the draft; it must be the frozen candidate's
         run: |
           test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -p "$INSTALLER.sha256" -D "$RUNNER_TEMP/in"
           cd "$RUNNER_TEMP/in"
-          "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
+          "$PYTHON" -I -c "import hashlib, json, sys; d = hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest(); \
+          assert d == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'; \
+          assert d == json.load(open(sys.argv[2]))[sys.argv[1]], 'is not the frozen candidate'" \
+            "$INSTALLER" "$RUNNER_TEMP/candidate/candidate.json"
+          mkdir -p "$RUNNER_TEMP/verified"
 
       - name: When latest.json names mac, the DMG must be signed and stapled
         if: runner.os == 'macOS'
@@ -99,14 +148,18 @@ jobs:
           [ -n "$EXPECTED_PUBLISHER" ] || { echo "::error::signing-policy.json has no signer"; exit 1; }
           export EXPECTED_PUBLISHER EXPECTED_THUMBPRINTS
           setup="$RUNNER_TEMP/in/TakeoffPal-Setup.exe"
+          mkdir -p "$RUNNER_TEMP/verified"
           status="$(pwsh -NoProfile -Command "(Get-AuthenticodeSignature -LiteralPath '$setup').Status" | tr -d '\r')"
-          # The policy and the file decide, not which secrets exist: unsigned ships only under the explicit
-          # "optional" exception, and any signature present must be valid, timestamped and the LLC's.
-          if [ "$policy" = optional ] && [ "$status" = NotSigned ]; then
-            echo "Setup.exe is unsigned; allowed while signing-policy.json says optional"
+          # The policy and the file decide, not which secrets exist: unsigned ships only under "optional" AND an
+          # unsigned_exceptions entry naming this tag and this exact file (Tim's approval for that one release);
+          # any signature present must be valid, timestamped, the LLC's and pinned.
+          if [ "$status" = NotSigned ] && [ "$policy" = optional ] && \
+              "$PYTHON" -I .github/windows-sign-tools.py exception TakeoffPal-Setup.exe "$TAG" "$setup"; then
+            echo 0 > "$RUNNER_TEMP/verified/TakeoffPal-Setup.exe.signed"
             exit 0
           fi
           pwsh -NoProfile -File .github/sign-windows.ps1 verify "$setup"
+          echo 1 > "$RUNNER_TEMP/verified/TakeoffPal-Setup.exe.signed"
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -139,6 +192,7 @@ jobs:
       - name: Record the digest of the exact installer this leg verified
         run: |
           mkdir -p "$RUNNER_TEMP/verified"
+          [ -f "$RUNNER_TEMP/verified/$INSTALLER.signed" ] || echo 0 > "$RUNNER_TEMP/verified/$INSTALLER.signed"
           "$PYTHON" -I -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" \
             "$RUNNER_TEMP/in/$INSTALLER" > "$RUNNER_TEMP/verified/$INSTALLER.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -146,7 +200,7 @@ jobs:
           name: verified-${{ matrix.os }}
           path: ${{ runner.temp }}/verified/
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: proof-${{ matrix.os }}
@@ -166,7 +220,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -175,32 +229,35 @@ jobs:
           pattern: verified-*
           merge-multiple: true
           path: ${{ runner.temp }}/verified
-      - name: The draft is exactly what the checks verified, with a signed, exact update note
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate
+      - name: The draft is the frozen candidate, with a signed, exact update note
         run: |
           set -euo pipefail
           test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/draft"
-          previous=-
-          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2> /dev/null || true)"
-          if [ -n "$latest" ] && [ "$latest" != "$TAG" ]; then
-            gh release download "$latest" -R "$GITHUB_REPOSITORY" -p latest.json -D "$RUNNER_TEMP/previous"
-            previous="$RUNNER_TEMP/previous/latest.json"
-          fi
+          # The current Latest's note is the sequence baseline; failing to read it is an error, never "no baseline".
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          [ -n "$latest" ] && [ "$latest" != "$TAG" ] || { echo "::error::no usable Latest release to compare with"; exit 1; }
+          gh release download "$latest" -R "$GITHUB_REPOSITORY" -p latest.json -D "$RUNNER_TEMP/previous"
           uv run -q --no-project --with cryptography==46.0.3 python -I .github/release-check.py check "$RUNNER_TEMP/draft" \
-            "$RUNNER_TEMP/verified" "$GITHUB_REPOSITORY" "$TAG" .github/update-public-key.txt "$previous" "$RUNNER_TEMP/approved.json"
+            "$RUNNER_TEMP/verified" "$RUNNER_TEMP/candidate" "$GITHUB_REPOSITORY" "$TAG" .github/update-public-key.txt \
+            "$RUNNER_TEMP/previous/latest.json"
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          # Right before publishing: GitHub's own digests of every asset must still be the checked bytes.
+          # Right before publishing: GitHub's own digests of every asset must still be the frozen candidate.
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/assets.json"
-          python3 -I .github/release-check.py digests "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/assets.json" draft
+          python3 -I .github/release-check.py digests "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/assets.json" draft
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/releases-key" && chmod 600 "$RUNNER_TEMP/releases-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/releases-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
-          # Published releases are immutable; confirm what went out is still the checked set.
+          # Published releases are immutable; this confirms what went out is the candidate (and alerts if not).
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets > "$RUNNER_TEMP/assets.json"
-          python3 -I .github/release-check.py digests "$RUNNER_TEMP/approved.json" "$RUNNER_TEMP/assets.json" published
+          python3 -I .github/release-check.py digests "$RUNNER_TEMP/candidate/candidate.json" "$RUNNER_TEMP/assets.json" published

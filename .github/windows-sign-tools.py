@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -59,6 +60,8 @@ def cmd_ready(_args: list[str]) -> None:
 
 
 POLICY = Path(__file__).resolve().parent / "signing-policy.json"
+# Installers that may ship unsigned, and only by an exception naming the exact tag and SHA-256 (Tim's approval).
+UNSIGNED_OK = {"TakeoffPal-Setup.exe": "windows", "TakeoffPal-Mac-arm64.dmg": "mac"}
 
 
 def load_policy() -> dict:
@@ -76,6 +79,15 @@ def load_policy() -> dict:
         die("signing-policy.json windows_thumbprints must be a list of 40-character uppercase SHA-1 thumbprints")
     if policy["windows"] == "required" and not pins:
         die("signing-policy.json requires Windows signing but pins no certificate thumbprint")
+    exceptions = policy.get("unsigned_exceptions")
+    if not isinstance(exceptions, list):
+        die("signing-policy.json unsigned_exceptions must be a list")
+    for entry in exceptions:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("tag"), str)
+                or not re.fullmatch(r"v[0-9][^-]*(-[A-Za-z0-9.]+)?-[0-9a-f]{8}", entry["tag"])
+                or not set(entry) - {"tag"} or set(entry) - {"tag", *UNSIGNED_OK}
+                or any(not re.fullmatch(r"[0-9a-f]{64}", str(entry[k])) for k in set(entry) - {"tag"})):
+            die("each signing-policy.json unsigned_exceptions entry is {tag, <installer name>: <sha256>, ...}")
     return policy
 
 
@@ -89,6 +101,22 @@ def cmd_policy(_args: list[str]) -> None:
         print(",".join(policy["windows_thumbprints"]))
     else:
         print(policy[_args[0]])
+
+
+def cmd_exception(_args: list[str]) -> None:
+    """exit 0: signing-policy.json allows exactly this unsigned file for this tag (its system is "optional" and an
+    unsigned_exceptions entry names the tag and the file's SHA-256). exit 3: it does not. exit 1: bad input."""
+    if len(_args) != 3 or _args[0] not in UNSIGNED_OK:
+        die("usage: windows-sign-tools.py exception <installer name> <tag> <file>")
+    name, tag, path = _args[0], _args[1].strip(), Path(_args[2])
+    policy = load_policy()
+    digest = sha256_file(path)
+    allowed = policy[UNSIGNED_OK[name]] == "optional" and any(
+        entry["tag"] == tag and entry.get(name) == digest for entry in policy["unsigned_exceptions"])
+    if not allowed:
+        print(f"no unsigned exception for {name} {digest} in {tag}")
+        raise SystemExit(3)
+    print(f"unsigned exception approved for {name} {digest} in {tag}")
 
 
 def cmd_commit_from_tag(_args: list[str]) -> None:
@@ -219,11 +247,12 @@ def main() -> None:
     if len(sys.argv) < 2:
         die(
             "usage: windows-sign-tools.py "
-            "ready|policy|commit-from-tag|check-sha|manifest-commit|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
+            "ready|policy|exception|commit-from-tag|check-sha|manifest-commit|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
         )
     commands = {
         "ready": cmd_ready,
         "policy": cmd_policy,
+        "exception": cmd_exception,
         "commit-from-tag": cmd_commit_from_tag,
         "check-sha": cmd_check_sha,
         "manifest-commit": cmd_manifest_commit,

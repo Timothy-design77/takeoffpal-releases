@@ -15,6 +15,7 @@ on:
       - .github/tests/windows_shell_gate.py
       - .github/tests/test_release_check.py
       - .github/release-check.py
+      - .github/RELEASE-CONTRACT.md
       - .github/update-public-key.txt
       - .github/workflows/windows-sign.yml
       - .github/workflows/windows-sign-selftest.yml
