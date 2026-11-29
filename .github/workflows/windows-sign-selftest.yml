@@ -16,6 +16,8 @@ on:
       - .github/tests/test_release_check.py
       - .github/release-check.py
       - .github/RELEASE-CONTRACT.md
+      - .github/tests/test_owner_sign_note.py
+      - tools/owner-sign-note.py
       - .github/update-public-key.txt
       - .github/workflows/windows-sign.yml
       - .github/workflows/windows-sign-selftest.yml
@@ -39,7 +41,9 @@ jobs:
       - name: Fixtures
         run: uv run -q --with pyyaml==6.0.2 python .github/tests/test_windows_sign.py
       - name: Ship's publish check (exact verified bytes, signed update note)
-        run: uv run -q --no-project --with cryptography==46.0.3 python -I .github/tests/test_release_check.py
+        run: |
+          uv run -q --no-project --with cryptography==46.0.3 python -I .github/tests/test_release_check.py
+          uv run -q --no-project --with cryptography==46.0.3 python -I .github/tests/test_owner_sign_note.py
 
   real-windows:
     runs-on: windows-latest
