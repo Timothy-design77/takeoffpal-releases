@@ -84,7 +84,7 @@ jobs:
             spctl -a -vvv --type open --context context:primary-signature "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
             xcrun stapler validate "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
           fi
-      - name: When Azure signing values are set, Setup.exe must be Authenticode-signed
+      - name: When signing-policy.json requires it or signing is set up, Setup.exe must be signed by the LLC
         if: runner.os == 'Windows'
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -94,14 +94,18 @@ jobs:
           AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
           AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
         run: |
+          policy="$("$PYTHON" -I .github/windows-sign-tools.py policy windows)"
+          EXPECTED_PUBLISHER="$("$PYTHON" -I .github/windows-sign-tools.py policy signer)"
+          export EXPECTED_PUBLISHER
           set +e
           "$PYTHON" -I .github/windows-sign-tools.py ready
           status=$?
           set -e
-          if [ "$status" -eq 2 ]; then
+          # The policy, not whether the signing values happen to be set, decides whether unsigned may ship.
+          if [ "$status" -eq 2 ] && [ "$policy" != required ]; then
             exit 0
           fi
-          if [ "$status" -ne 0 ]; then
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
             exit "$status"
           fi
           pwsh -NoProfile -File .github/sign-windows.ps1 verify "$RUNNER_TEMP/in/TakeoffPal-Setup.exe"

@@ -3,8 +3,8 @@
 
 Never print environment values or file contents that might hold secrets.
 Subcommands exit 0 on success. `ready` exits 0 when every Azure signing
-value is set, and 2 when any is missing (so a missing value is not a
-generic failure).
+value is set, 2 when none is (signing is skipped), and 1 when only some
+are (a configuration error).
 """
 from __future__ import annotations
 
@@ -38,11 +38,42 @@ def sha256_file(path: Path) -> str:
 
 
 def cmd_ready(_args: list[str]) -> None:
+    """0: every Azure value is set. 2: none is set (sign nothing, as today). 1: only some are set, which is a
+    configuration error, never a reason to ship unsigned."""
     missing = [name for name in REQUIRED_ENV if not os.environ.get(name)]
-    if missing:
+    if len(missing) == len(REQUIRED_ENV):
         print("Azure signing values absent; leaving the unsigned installer in place.")
         raise SystemExit(2)
+    if missing:
+        die("Some Azure signing values are set but these are not: " + ", ".join(missing)
+            + ". Set all six or none.")
     print("Azure signing values are present.")
+
+
+POLICY = Path(__file__).resolve().parent / "signing-policy.json"
+
+
+def cmd_policy(_args: list[str]) -> None:
+    """Print signing-policy.json's rule for a system ("required" or "optional"), or its "signer" name."""
+    if len(_args) != 1 or _args[0] not in ("windows", "mac", "signer"):
+        die("usage: windows-sign-tools.py policy windows|mac|signer")
+    value = json.loads(POLICY.read_text(encoding="utf-8")).get(_args[0])
+    if _args[0] == "signer":
+        if not isinstance(value, str) or not value.strip():
+            die("signing-policy.json has no signer")
+    elif value not in ("required", "optional"):
+        die(f"signing-policy.json {_args[0]} must be required or optional")
+    print(value)
+
+
+def cmd_commit_from_tag(_args: list[str]) -> None:
+    """v<version>-<commit8> -> commit8: the Estimator commit the draft's installers were built from."""
+    if len(_args) != 1:
+        die("usage: windows-sign-tools.py commit-from-tag <tag>")
+    commit = _args[0].rsplit("-", 1)[-1]
+    if len(commit) != 8 or any(c not in "0123456789abcdef" for c in commit):
+        die("the tag must end in -<8 lowercase hex digits> (the Estimator commit)")
+    print(commit)
 
 
 def cmd_check_sha(_args: list[str]) -> None:
@@ -147,10 +178,12 @@ def main() -> None:
     if len(sys.argv) < 2:
         die(
             "usage: windows-sign-tools.py "
-            "ready|check-sha|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
+            "ready|policy|commit-from-tag|check-sha|write-sha|find-build|update-manifest|check-latest|version-from-tag ..."
         )
     commands = {
         "ready": cmd_ready,
+        "policy": cmd_policy,
+        "commit-from-tag": cmd_commit_from_tag,
         "check-sha": cmd_check_sha,
         "write-sha": cmd_write_sha,
         "find-build": cmd_find_build,

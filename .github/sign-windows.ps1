@@ -49,6 +49,18 @@ function Verify-One {
     $subject = $sig.SignerCertificate.Subject
     $issuer = $sig.SignerCertificate.Issuer
     $thumb = $sig.SignerCertificate.Thumbprint
+    # EXPECTED_PUBLISHER (signing-policy.json's signer): the certificate's CN must be exactly that legal name, so a
+    # personal or anyone else's valid certificate is refused.
+    if ($env:EXPECTED_PUBLISHER) {
+        $cn = $null
+        if ($subject -match '(?:^|,\s*)CN=(?:"(?<q>[^"]*)"|(?<p>[^,]*))') {
+            $cn = if ($Matches['q']) { $Matches['q'] } else { $Matches['p'].Trim() }
+        }
+        if ($cn -cne $env:EXPECTED_PUBLISHER) {
+            Write-Error ("{0} is signed by '{1}', not '{2}'" -f (Split-Path $Path -Leaf), $cn, $env:EXPECTED_PUBLISHER)
+            exit 1
+        }
+    }
     Write-Host ("OK {0}" -f (Split-Path $Path -Leaf))
     Write-Host ("  subject: {0}" -f $subject)
     Write-Host ("  issuer: {0}" -f $issuer)

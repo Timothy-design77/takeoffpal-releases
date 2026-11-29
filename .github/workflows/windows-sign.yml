@@ -3,6 +3,11 @@ name: Windows sign
 # inside TakeoffPal-Setup.exe, rebuilds the installer, signs Setup.exe and the
 # uninstaller, and replaces the draft assets. When any of those values is
 # missing, the job succeeds and leaves the unsigned installer in place.
+# With only some of them set, the job fails (a configuration error is never a
+# reason to ship unsigned). Every signature must name signing-policy.json's
+# signer (TakeoffPal LLC). Setup.exe is rebuilt with Estimator's own
+# ship/windows files at the commit the draft was built from (the tag's
+# -<commit8>), read with the ship environment's deploy key.
 # Signing changes the installer hash, so latest.json must be stamped after
 # this workflow, or this job fails if the existing note no longer matches.
 # Do not publish. ship.yml is the only path to Latest.
@@ -21,6 +26,7 @@ jobs:
   sign:
     runs-on: windows-latest
     timeout-minutes: 60
+    environment: ship  # main only; holds ESTIMATOR_DEPLOY_KEY, and the Azure federated credential trusts this subject
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
@@ -39,6 +45,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          echo "EXPECTED_PUBLISHER=$(python .github/windows-sign-tools.py policy signer)" >> "$GITHUB_ENV"
           test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Setup.exe -p TakeoffPal-Setup.exe.sha256 -D "$RUNNER_TEMP/in"
           python .github/windows-sign-tools.py check-sha "$RUNNER_TEMP/in/TakeoffPal-Setup.exe"
@@ -59,6 +66,29 @@ jobs:
             exit "$status"
           fi
           echo "sign=true" >> "$GITHUB_OUTPUT"
+
+      - name: Estimator's ship/windows at the draft's own commit
+        if: steps.ready.outputs.sign == 'true'
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -eu
+          commit="$(python .github/windows-sign-tools.py commit-from-tag "$TAG")"
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+          rm "$RUNNER_TEMP/estimator-key"
+          cd "$RUNNER_TEMP/estimator"
+          full="$(git rev-parse --verify --quiet "$commit^{commit}")" || { echo "::error::Estimator has no commit $commit"; exit 1; }
+          git merge-base --is-ancestor "$full" origin/combo/v5.2.0 || { echo "::error::$commit is not on combo/v5.2.0"; exit 1; }
+          mkdir "$RUNNER_TEMP/nsis"
+          for f in $(git ls-tree --name-only "$full" ship/windows/); do  # plain names, no spaces (Estimator's own files)
+            git show "$full:$f" > "$RUNNER_TEMP/nsis/${f##*/}"
+          done
+          test -f "$RUNNER_TEMP/nsis/Estimator.nsi"
+          echo "NSIS_DIR=$RUNNER_TEMP/nsis" >> "$GITHUB_ENV"
+          echo "ship/windows from Estimator $full"
 
       - name: Azure login
         if: steps.ready.outputs.sign == 'true'
@@ -133,9 +163,9 @@ jobs:
         run: |
           $version = python "$env:GITHUB_WORKSPACE\.github\windows-sign-tools.py" version-from-tag $env:TAG
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $nsisDir = Join-Path $env:GITHUB_WORKSPACE '.github\windows'
+          $nsisDir = $env:NSIS_DIR
           $script = Join-Path $env:RUNNER_TEMP 'signed.nsi'
-          $hook = Join-Path $nsisDir 'sign-one.ps1'
+          $hook = Join-Path $env:GITHUB_WORKSPACE '.github\windows\sign-one.ps1'
           $original = Get-Content -LiteralPath (Join-Path $nsisDir 'Estimator.nsi') -Raw
           $finalize = "!uninstfinalize 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hook`" `"%1`"' = 0"
           $utf8 = New-Object System.Text.UTF8Encoding $false

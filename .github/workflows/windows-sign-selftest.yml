@@ -1,0 +1,72 @@
+name: Windows signing self-test
+# Proves the Windows signing pieces without any signing secret: the fixtures (signing service and certificates mocked)
+# show the workflow skips cleanly with no values, fails on a partial set, runs every write step with all of them, and
+# that Ship follows signing-policy.json even when no value is set. On a real Windows runner, the verifier accepts a real
+# timestamped Microsoft signature only when Microsoft is the expected publisher, refuses it for TakeoffPal LLC, and
+# refuses an unsigned file. It never reads a secret and never touches a release.
+on:
+  pull_request:
+    paths:
+      - .github/sign-windows.ps1
+      - .github/windows-sign-tools.py
+      - .github/signing-policy.json
+      - .github/windows/**
+      - .github/tests/test_windows_sign.py
+      - .github/workflows/windows-sign.yml
+      - .github/workflows/windows-sign-selftest.yml
+      - .github/workflows/ship.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: NSIS for the uninstaller-hook regression (pwsh is on the image)
+        run: sudo apt-get install -y -q nsis > /dev/null && makensis -VERSION && pwsh -Version
+      - name: Fixtures
+        run: uv run -q --with pyyaml==6.0.2 python .github/tests/test_windows_sign.py
+
+  real-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: No signing values - the workflow's ready check says skip
+        shell: bash
+        run: |
+          set +e
+          python .github/windows-sign-tools.py ready
+          status=$?
+          set -e
+          [ "$status" -eq 2 ] || { echo "::error::ready exited $status with no values set"; exit 1; }
+      - name: The verifier on real signatures
+        shell: pwsh
+        run: |
+          $roots = @("${env:ProgramFiles(x86)}\Windows Kits\10\bin", "${env:ProgramFiles}\Windows Kits\10\bin")
+          $signed = $roots | Where-Object { Test-Path -LiteralPath $_ } |
+            ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue } |
+            Where-Object { $_.DirectoryName -match '\\x64$' } | Select-Object -First 1
+          if (-not $signed) { Write-Error 'no signtool.exe on the image to use as a signed sample'; exit 1 }
+          $verify = '.github/sign-windows.ps1'
+          $env:EXPECTED_PUBLISHER = 'Microsoft Corporation'
+          pwsh -NoProfile -File $verify verify $signed.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Error 'a real Microsoft signature was refused'; exit 1 }
+          $env:EXPECTED_PUBLISHER = 'TakeoffPal LLC'
+          pwsh -NoProfile -File $verify verify $signed.FullName
+          if ($LASTEXITCODE -eq 0) { Write-Error 'a Microsoft signature passed as TakeoffPal LLC'; exit 1 }
+          $unsigned = Join-Path $env:RUNNER_TEMP 'unsigned.exe'
+          Set-Content -LiteralPath $unsigned -Value 'not signed'
+          pwsh -NoProfile -File $verify verify $unsigned
+          if ($LASTEXITCODE -eq 0) { Write-Error 'an unsigned file passed'; exit 1 }
+          Write-Host 'verifier: real signature accepted only for its own publisher; unsigned refused'
+          exit 0  # the last verify call above left LASTEXITCODE at 1 on purpose
