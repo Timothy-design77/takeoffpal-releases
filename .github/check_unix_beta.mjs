@@ -114,8 +114,9 @@ proof: try {
   if (process.platform === 'darwin') {
     const mount = path.join(output, 'mounted'); fs.mkdirSync(mount);
     run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, artifact]);
-    installed = path.join(applications, 'TakeoffPal.app');
-    try { run('ditto', [path.join(mount, 'TakeoffPal.app'), installed]); }
+    const name = fs.readdirSync(mount).find(entry => entry.endsWith('.app'));  // "Takeoff Pal.app" (was TakeoffPal.app)
+    installed = path.join(applications, name);
+    try { run('ditto', [path.join(mount, name), installed]); }
     finally { run('hdiutil', ['detach', mount]); }
     executable = path.join(installed, 'Contents/MacOS/TakeoffPal');
   } else {
