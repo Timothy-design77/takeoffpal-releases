@@ -107,7 +107,7 @@ jobs:
             test -s "$app/Contents/Resources/${icon%.icns}.icns"
             open -a "Takeoff Pal" --args --no-browser --port 0 --session-file "$RUNNER_TEMP/opened.json"
             started "$RUNNER_TEMP/opened.json"; pkill -f "$app" || true
-            mdls -name kMDItemDisplayName -name kMDItemCFBundleIdentifier "$app" | tee "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
+            echo "$found" > "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
           Windows)
             pwsh -NoProfile -Command '
               $ErrorActionPreference = "Stop"
