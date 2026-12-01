@@ -66,6 +66,49 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs" \
             node .github/check_unix_beta.mjs --artifact "$RUNNER_TEMP/in/$INSTALLER" --output "$RUNNER_TEMP/proof"
+      # Release check: installed from the public download, the app is found by name in the system's app launcher (with
+      # its icon) and opens from there. Linux: the launcher entry the first start writes; Mac: /Applications, found by
+      # LaunchServices; Windows: the Start menu and Desktop shortcuts.
+      - name: Found by name in the app launcher and opens
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/proof"
+          started() { for _ in $(seq 1 60); do [ -s "$1" ] && return 0; sleep 2; done; return 1; }
+          case "$RUNNER_OS" in
+          Linux)
+            app="$HOME/Applications/TakeoffPal-Linux-x86_64.AppImage"; mkdir -p "$(dirname "$app")"
+            cp "$RUNNER_TEMP/in/$INSTALLER" "$app"; chmod 755 "$app"
+            "$app" --no-browser --port 0 --session-file "$RUNNER_TEMP/first.json" & started "$RUNNER_TEMP/first.json"; kill $! || true
+            entry="$HOME/.local/share/applications/takeoffpal.desktop"
+            grep -qx 'Name=Takeoff Pal' "$entry" && grep -q "^Exec=\"$app\"$" "$entry"
+            icon=$(sed -n 's/^Icon=//p' "$entry"); test -s "$icon"
+            log="$HOME/.local/share/Estimator/logs/estimator.log"; before=$(wc -l < "$log")
+            sudo apt-get install -y -qq libglib2.0-bin > /dev/null; gio launch "$entry"
+            for _ in $(seq 1 60); do [ "$(wc -l < "$log")" -gt "$before" ] && break; sleep 2; done
+            test "$(wc -l < "$log")" -gt "$before"; cp "$entry" "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
+          macOS)
+            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
+            ditto "$RUNNER_TEMP/m/TakeoffPal.app" /Applications/TakeoffPal.app; hdiutil detach "$RUNNER_TEMP/m"
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/TakeoffPal.app
+            test "$(osascript -e 'POSIX path of (path to application "Takeoff Pal")')" = /Applications/TakeoffPal.app/
+            icon=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' /Applications/TakeoffPal.app/Contents/Info.plist)
+            test -s "/Applications/TakeoffPal.app/Contents/Resources/${icon%.icns}.icns"
+            open -a "Takeoff Pal" --args --no-browser --port 0 --session-file "$RUNNER_TEMP/opened.json"
+            started "$RUNNER_TEMP/opened.json"; pkill -f TakeoffPal.app || true
+            mdls -name kMDItemDisplayName -name kMDItemCFBundleIdentifier /Applications/TakeoffPal.app | tee "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
+          Windows)
+            pwsh -NoProfile -Command '
+              $ErrorActionPreference = "Stop"
+              $links = @((Join-Path ([Environment]::GetFolderPath("Programs")) "Takeoff Pal.lnk"), (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Takeoff Pal.lnk"))
+              foreach ($link in $links) { if (-not (Test-Path $link)) { throw "missing $link" } }
+              $root = Join-Path $env:LOCALAPPDATA "Programs\Estimator\versions"
+              Start-Process $links[0]
+              $app = $null; foreach ($i in 1..60) { $app = Get-Process pythonw -EA SilentlyContinue | Where-Object { $_.Path -like "$root*" }; if ($app) { break }; Start-Sleep 2 }
+              if (-not $app) { throw "the Start menu shortcut did not open Takeoff Pal" }
+              $links | Out-File (Join-Path $env:RUNNER_TEMP "proof\launcher-entry.txt"); $app | Stop-Process -Force' ;;
+          esac
+          echo "PASS: found by name in the app launcher and opens"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
