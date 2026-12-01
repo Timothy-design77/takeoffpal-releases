@@ -79,16 +79,19 @@ jobs:
           Linux)
             app="$HOME/Applications/TakeoffPal-Linux-x86_64.AppImage"; mkdir -p "$(dirname "$app")"
             cp "$RUNNER_TEMP/in/$INSTALLER" "$app"; chmod 755 "$app"
+            # the install check's own ready signal: the app hands its window address to $BROWSER once it is ready
+            printf '#!/bin/sh\necho "$1" > "%s/opened-url"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/browser.sh"
+            chmod 755 "$RUNNER_TEMP/browser.sh"; export BROWSER="$RUNNER_TEMP/browser.sh %s"
             "$app" --no-browser --port 0 --session-file "$RUNNER_TEMP/first.json" & first=$!
             entry="$HOME/.local/share/applications/takeoffpal.desktop"
-            for _ in $(seq 1 60); do [ -s "$entry" ] && break; sleep 2; done; kill "$first" || true
+            for _ in $(seq 1 60); do [ -s "$entry" ] && break; sleep 2; done
+            kill "$first" || true; wait "$first" || true
             cat "$entry"; grep -qx 'Name=Takeoff Pal' "$entry"; grep -qx 'Icon=takeoffpal' "$entry"
             test -s "$HOME/.local/share/icons/hicolor/scalable/apps/takeoffpal.svg"
-            log="$HOME/.local/share/Estimator/logs/estimator.log"; before=$(wc -l < "$log")
             sudo apt-get install -y -qq libglib2.0-bin > /dev/null
-            gio launch "$entry" &
-            for _ in $(seq 1 60); do [ "$(wc -l < "$log")" -gt "$before" ] && break; sleep 2; done
-            test "$(wc -l < "$log")" -gt "$before"  # the app started from its launcher entry (and logged)
+            gio launch "$entry"
+            for _ in $(seq 1 90); do [ -s "$RUNNER_TEMP/opened-url" ] && break; sleep 2; done
+            grep -q '^http://127.0.0.1:' "$RUNNER_TEMP/opened-url"  # opened from its launcher entry, window handed over
             pkill -f TakeoffPal || true; cp "$entry" "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
           macOS)
             hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
@@ -96,7 +99,10 @@ jobs:
             ditto "$app" "/Applications/$(basename "$app")"; hdiutil detach "$RUNNER_TEMP/m"
             app="/Applications/$(basename "$app")"
             /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
-            test "$(osascript -e 'POSIX path of (path to application "Takeoff Pal")')" = "$app/"
+            # found by name through LaunchServices without launching it (AppleScript's "path to application" launches
+            # the app and waits for an Apple event a script-launched app never answers: the earlier time-out)
+            found=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.fullPathForApplication("Takeoff Pal").js')
+            test "$found" = "$app"
             icon=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")
             test -s "$app/Contents/Resources/${icon%.icns}.icns"
             open -a "Takeoff Pal" --args --no-browser --port 0 --session-file "$RUNNER_TEMP/opened.json"
