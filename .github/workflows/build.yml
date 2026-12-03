@@ -29,7 +29,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    steps: &steps  # the Windows job runs these same steps; the last two each run on one system
+    steps: &steps  # the Windows job runs these same steps
       - name: Estimator at the commit, which must be on r/app-release
         id: estimator
         env:
@@ -43,8 +43,7 @@ jobs:
           rm "$RUNNER_TEMP/estimator-key"
           git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
           git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RUNNER_TEMP/estimator/pyproject.toml")"
-          echo "VERSION=$version" >> "$GITHUB_ENV" && echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RUNNER_TEMP/estimator/pyproject.toml")" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Python 3.12.14, the build the installers ship
         run: |
@@ -53,28 +52,10 @@ jobs:
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '24.19.0'  # with npm 11.17.0, the registered npm
-      - name: Build the installers (Linux and Mac app on Linux; Windows with the repo's own builder on Windows)
+      - name: Build the installers (Linux and Mac app on Linux; the Windows Setup on Windows)
         env:
           KIND: ${{ runner.os == 'Windows' && 'windows' || 'unix' }}
         run: '"$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"'
-      - name: Wrap the Windows build with NSIS 3.11 (pinned) as TakeoffPal-Setup.exe
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $t = $env:RUNNER_TEMP
-          curl.exe -sSfL -o "$t\nsis.zip" 'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download'
-          if ((Get-FileHash "$t\nsis.zip").Hash -ne 'C7D27F780DDB6CFFB4730138CD1591E841F4B7EDB155856901CDF5F214394FA1') {
-            throw 'The NSIS download does not match its pinned SHA-256'
-          }
-          Expand-Archive "$t\nsis.zip" $t
-          Push-Location "$t\out\nsis"
-          & "$t\nsis-3.11\makensis.exe" /V2 /DTESTER "/DBUILD=$t\out\bundle" "/DVERSION=$env:VERSION" "/DOUTDIR=$t\out" Estimator.nsi
-          Pop-Location
-          Move-Item "$t\out\Estimator-Setup-$env:VERSION.exe" "$t\out\TakeoffPal-Setup.exe"
-          $hash = (Get-FileHash "$t\out\TakeoffPal-Setup.exe").Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText("$t\out\TakeoffPal-Setup.exe.sha256", "$hash  TakeoffPal-Setup.exe`n")
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ runner.os }}
