@@ -114,8 +114,12 @@ proof: try {
   if (process.platform === 'darwin') {
     const mount = path.join(output, 'mounted'); fs.mkdirSync(mount);
     run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mount, artifact]);
-    installed = path.join(applications, 'TakeoffPal.app');
-    try { run('ditto', [path.join(mount, 'TakeoffPal.app'), installed]); }
+    try {  // the .app the DMG holds: "Takeoff Pal.app" (was TakeoffPal.app); the DMG is detached whatever happens
+      const name = fs.readdirSync(mount).find(entry => entry.endsWith('.app'));
+      assert.ok(name, 'the DMG holds no .app');
+      installed = path.join(applications, name);
+      run('ditto', [path.join(mount, name), installed]);
+    }
     finally { run('hdiutil', ['detach', mount]); }
     executable = path.join(installed, 'Contents/MacOS/TakeoffPal');
   } else {
