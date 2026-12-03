@@ -56,16 +56,37 @@ jobs:
         env:
           KIND: ${{ runner.os == 'Windows' && 'windows' || 'unix' }}
         run: '"$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"'
+      - name: Encrypt the installers for the draft job (a run's artifacts are public; only the draft job can read these)
+        env:
+          HANDOFF_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA0PqK1QX3ROdNYM1If1MI
+            95j8bNyR1ytSVsMU6jNgGxq9xsRYg1hENK52J0XS5qw9CCR25dXBicRivgh5UZkN
+            gL7xqxO+TQZUuf7jIRvaOHEI1wOwyWZZw1M28AQGL14Jc1JXWtCrs8G42gCwqiiU
+            A4af3WXsbyTbtDbUH/j50y9L7YvD3Yd2ipNiyg4W/FKbyDeAnuJpMGz8u7pLoB4K
+            x6HjK93KGbtvWfeSlMSJcN2TW/I412CWuzlbn9bPhrAkWOIaqRF2Wm2HCAeuC7Y0
+            fIOnj12EVuPXMiGNEXKpbM6dOciUcZ9lOntqy25rMdGzOWWUy5XoQnZ9mriJ7qwP
+            9f9C7Cs4SLrHbhH0cWzg2a7wtOxFeey85yzuXbzoVxG+miECfycP+nhVBgIp4oos
+            Ca+yktFegjksJrcSY5ebn4bNBWjK6jilrforzwDLBeteFG2pQVcA22rJOaD7ou2+
+            QsPEjc+x4LUXaK2Kn6sHHMOKz5q6dWwAEadGnJpDUZvdrTWZr05sMajvcofZVSBF
+            DH/wiBwpWwZ2gHJtqxbW5HHMFUPo/gxWG0BUIs928gPFPdLpQFU7xs8zubEUUPR0
+            zsrmFMfYEIZRKKg8k2v+0z8ZUNsWDhUtFOJ4/dCUg7sqnjX84SnI1cHggWFPrQdn
+            SFOck5pfpwpdgfN81Id39DMCAwEAAQ==
+            -----END PUBLIC KEY-----
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/out"
+          mapfile -t files < <(find . -type f \( -name 'TakeoffPal-Linux-x86_64.*' -o -name 'TakeoffPal-Mac-arm64.zip*' -o -name 'TakeoffPal-Setup.exe*' \))
+          printf '%s\n' "$HANDOFF_PUBLIC_KEY" > handoff.pem
+          mkdir ../handoff && openssl rand -hex 32 | tr -d '\r\n' > key  # a one-time key (no line end, so Windows and Linux agree), itself encrypted to the draft job's key
+          openssl pkeyutl -encrypt -pubin -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key -out "../handoff/$RUNNER_OS.key"
+          tar -cf - "${files[@]}" | openssl enc -aes-256-cbc -pbkdf2 -pass file:key -out "../handoff/$RUNNER_OS.tar"
+          rm key
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ runner.os }}
           if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/out/linux/TakeoffPal-Linux-x86_64.AppImage*
-            ${{ runner.temp }}/out/linux/TakeoffPal-Linux-x86_64.tar.gz
-            ${{ runner.temp }}/out/mac/TakeoffPal-Mac-arm64.zip*
-            ${{ runner.temp }}/out/TakeoffPal-Setup.exe*
-
+          path: ${{ runner.temp }}/handoff
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -89,8 +110,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/files
+          path: ${{ runner.temp }}/handoff
           merge-multiple: true
+      - name: Decrypt the installers
+        env:
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this job reads it; it never touches disk
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/files" && cd "$RUNNER_TEMP/files"
+          for os in Linux Windows; do
+            k="$(openssl pkeyutl -decrypt -inkey <(printf '%s\n' "$HANDOFF_KEY") -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/$os.key")"
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$os.tar" | tar -xf -
+          done
       - name: Draft release build-<commit8> with every file (a rerun reuses its own draft)
         id: draft
         run: |
