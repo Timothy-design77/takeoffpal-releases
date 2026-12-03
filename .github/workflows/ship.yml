@@ -64,7 +64,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -eu
-          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx latest.json; then
+          note="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "latest.json")')"
+          if [ "$note" = false ]; then
             echo "No update note in the draft; unsigned Mac DMG is allowed"
             exit 0
           fi
@@ -109,9 +110,9 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
           "$PYTHON" -I - "$RUNNER_TEMP/tgz/TakeoffPal-Linux-x86_64.tar.gz" "$RUNNER_TEMP/in/$INSTALLER" <<'EOF'
           import hashlib, sys, tarfile
-          with tarfile.open(sys.argv[1]) as archive:
+          with tarfile.open(sys.argv[1], 'r:gz') as archive:
               [member] = archive.getmembers()
-              assert member.name == 'TakeoffPal-Linux-x86_64.AppImage' and member.isfile() and member.mode & 0o777 == 0o755, member
+              assert member.name == 'TakeoffPal-Linux-x86_64.AppImage' and member.isfile() and member.mode == 0o755, member
               inside = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
           assert inside == hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest(), 'the .tar.gz holds another AppImage'
           EOF
