@@ -138,8 +138,9 @@ try {
     $app = Start-Estimator
     $items = Api $app GET '/api/v1/library/items'
     $source = (Api $app GET '/api/v1/session').catalog_source
-    $csv = (Get-FileHash (Join-Path (Version)[0].FullName 'app\src\estimator\costing\library.csv')).Hash
-    Check 'built-in library connected on a fresh user, no picker' ($items.items.Count -eq 1903 -and $csv -in @('351868e0fc6b3c0eaecb9a4a0521766a31a319b233cd7f89169be38a45332ab0', '55c20bb600019db81548d3197aac7ad302d55ba09c37ea87c4548b13e4208377', '87c9b94a2aa878fe652ce4b5e57ba1a348657fdd21d95967d0709d72fc9bedeb', 'fbf6c30cb36cc01f683653143dc9fdb5c9fbd640ca5707e5b77c33ba8fd90289') -and $source.licence_note -eq $items.licence_note -and $source.licence_note -like '*2026 TakeoffPal*') "$($items.items.Count) items, $csv, $($source.licence_note)"
+    # Each build locks the library afresh (new bytes every time), so check it is locked, not its hash.
+    $csv = -join [char[]]([IO.File]::ReadAllBytes((Join-Path (Version)[0].FullName 'app\src\estimator\costing\library.csv'))[0..7])
+    Check 'built-in library connected on a fresh user, no picker' ($items.items.Count -eq 1903 -and $csv -ceq "TPLOCK1`n" -and $source.licence_note -eq $items.licence_note -and $source.licence_note -like '*2026 TakeoffPal*') "$($items.items.Count) items, locked $($csv -ceq "TPLOCK1`n"), $($source.licence_note)"
     $id = (Api $app POST '/api/v1/project/create' @{ name = 'Install test' }).project_id
     Stop-Estimator $app
     $job = Join-Path $jobs 'Install test.sqlite'

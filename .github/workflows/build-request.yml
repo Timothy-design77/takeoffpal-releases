@@ -1,0 +1,15 @@
+name: Build request
+# Estimator's Installers workflow pushes build/<commit> here after each merge into r/app-release. Nothing runs here:
+# build.yml starts when this finishes and runs main's copy of itself, the only code that gets the ship keys.
+on:
+  push:
+    branches: ['build/**']
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Build requested for Estimator ${GITHUB_REF_NAME#build/}"
