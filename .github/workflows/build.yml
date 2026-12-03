@@ -1,97 +1,102 @@
 name: Build
-# The three installers of one Estimator r/app-release commit, into a draft release tagged build-<commit8> that Ship can
-# take (give the draft its public tag, plain v<version>, before the Ship run). Started by build-request.yml finishing,
-# so this runs main's reviewed copy: the pushed branch never runs code with the keys. Publishes nothing.
+# The three installers of one Estimator r/app-release commit, into a draft release tagged build-<commit8>. Started by
+# Estimator's Installers workflow after each merge into r/app-release (workflow_dispatch, main's copy of this file, so
+# the ship environment's read key is allowed). Publishes nothing: give the draft its public tag, plain v<version>
+# (gh release edit build-<commit8> --tag v5.x.y), then run Ship as before.
 on:
-  workflow_run:
-    workflows: [Build request]
-    types: [completed]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Estimator commit on r/app-release (40 characters)
+        required: true
 
 permissions:
   contents: write
 
-concurrency: ${{ github.event.workflow_run.head_branch }}
+concurrency: build-${{ inputs.commit }}
 
 env:
   GH_TOKEN: ${{ github.token }}
-  BRANCH: ${{ github.event.workflow_run.head_branch }}
+  COMMIT: ${{ inputs.commit }}
 
 jobs:
   linux:
-    if: github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'build/')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
     outputs:
-      tag: ${{ steps.draft.outputs.tag }}
-    steps:
-      - name: Estimator at the requested commit, which must be on r/app-release
+      tag: ${{ steps.estimator.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    steps: &steps  # the Windows job runs these same steps; the last two each run on one system
+      - name: Estimator at the commit, which must be on r/app-release
+        id: estimator
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
         run: |
           set -eu
-          sha="${BRANCH#build/}"
-          echo "$sha" | grep -qxE '[0-9a-f]{40}'
+          echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone -q --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git -c core.autocrlf=false clone -q --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
-          git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$sha" HEAD
-          git -C "$RUNNER_TEMP/estimator" checkout -q "$sha"
+          git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
+          git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
+          echo "TAG=build-${COMMIT:0:8}" >> "$GITHUB_ENV" && echo "tag=build-${COMMIT:0:8}" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RUNNER_TEMP/estimator/pyproject.toml")" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Python 3.12.14, the build the installers ship
+        run: |
+          uv python install 3.12.14
+          echo "PYTHON=$(uv python find 3.12.14)" >> "$GITHUB_ENV"
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
           node-version: '24.19.0'
-      - name: Build the Linux AppImage and .tar.gz, the Mac app zip and the Windows build folder
+      - name: npm 11.17.0, the registered npm
+        run: npm install -g --no-audit --no-fund npm@11.17.0
+      - name: Build the installers (Linux and Mac app on Linux; Windows with the repo's own builder on Windows)
+        env:
+          KIND: ${{ runner.os == 'Windows' && 'windows' || 'unix' }}
+        run: '"$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"'
+      - name: Draft release with the Linux files and the Mac app zip
+        if: runner.os == 'Linux'
         run: |
           set -eu
-          sudo apt-get update -qq && sudo apt-get install -y -qq 7zip > /dev/null
-          uv python install 3.12.14
-          uv venv -q --seed -p 3.12.14 "$RUNNER_TEMP/py"
-          "$RUNNER_TEMP/py/bin/python" "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$RUNNER_TEMP/out"
-          cd "$RUNNER_TEMP/out/windows" && zip -q -r ../windows-build.zip bundle nsis
-      - name: Draft release with the Linux files, the Mac zip and the Windows build
-        id: draft
-        run: |
-          set -eu
-          sha="${BRANCH#build/}"; tag="build-${sha:0:8}"; o="$RUNNER_TEMP/out"
-          gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --title "Build ${sha:0:8}" --notes "Estimator $sha (r/app-release)" \
+          o="$RUNNER_TEMP/out"
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Takeoff Pal $VERSION (build ${COMMIT:0:8})" \
+            --notes "Estimator $COMMIT (r/app-release)" \
             "$o/linux/TakeoffPal-Linux-x86_64.AppImage" "$o/linux/TakeoffPal-Linux-x86_64.AppImage.sha256" \
-            "$o/linux/TakeoffPal-Linux-x86_64.tar.gz" "$o/mac/TakeoffPal-Mac-arm64.zip" "$o/mac/TakeoffPal-Mac-arm64.zip.sha256" \
-            "$o/windows-build.zip"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-  windows:
-    needs: linux
-    runs-on: windows-latest
-    timeout-minutes: 30
-    env:
-      TAG: ${{ needs.linux.outputs.tag }}
-    defaults:
-      run:
+            "$o/linux/TakeoffPal-Linux-x86_64.tar.gz" "$o/mac/TakeoffPal-Mac-arm64.zip" "$o/mac/TakeoffPal-Mac-arm64.zip.sha256"
+      - name: Wrap the Windows build with NSIS 3.11 (pinned) and attach TakeoffPal-Setup.exe
+        if: runner.os == 'Windows'
         shell: pwsh
-    steps:
-      - name: Package the Windows build with NSIS 3.11 (pinned) and attach TakeoffPal-Setup.exe
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $t = $env:RUNNER_TEMP
           curl.exe -sSfL -o "$t\nsis.zip" 'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download'
           if ((Get-FileHash "$t\nsis.zip").Hash -ne 'C7D27F780DDB6CFFB4730138CD1591E841F4B7EDB155856901CDF5F214394FA1') {
             throw 'The NSIS download does not match its pinned SHA-256'
           }
           Expand-Archive "$t\nsis.zip" $t
-          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p windows-build.zip -D $t
-          Expand-Archive "$t\windows-build.zip" "$t\w"
-          $version = '5.2.0-' + $env:TAG.Substring(6)
-          Push-Location "$t\w\nsis"
-          & "$t\nsis-3.11\makensis.exe" /V2 /DTESTER "/DBUILD=$t\w\bundle" "/DVERSION=$version" "/DOUTDIR=$t" Estimator.nsi
-          if ($LASTEXITCODE) { throw "makensis exited $LASTEXITCODE" }
+          Push-Location "$t\out\nsis"
+          & "$t\nsis-3.11\makensis.exe" /V2 /DTESTER "/DBUILD=$t\out\bundle" "/DVERSION=$env:VERSION" "/DOUTDIR=$t" Estimator.nsi
           Pop-Location
-          Move-Item "$t\Estimator-Setup-$version.exe" "$t\TakeoffPal-Setup.exe"
+          Move-Item "$t\Estimator-Setup-$env:VERSION.exe" "$t\TakeoffPal-Setup.exe"
           $hash = (Get-FileHash "$t\TakeoffPal-Setup.exe").Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$t\TakeoffPal-Setup.exe.sha256", "$hash  TakeoffPal-Setup.exe`n")
-          gh release upload $env:TAG -R $env:GITHUB_REPOSITORY "$t\TakeoffPal-Setup.exe" "$t\TakeoffPal-Setup.exe.sha256"
-          gh release delete-asset $env:TAG windows-build.zip -R $env:GITHUB_REPOSITORY -y
+          gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$t\TakeoffPal-Setup.exe" "$t\TakeoffPal-Setup.exe.sha256"
+
+  windows:
+    needs: linux  # attaches to the draft the Linux job made
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
+    defaults:
+      run:
+        shell: bash
+    steps: *steps
 
   mac:
     needs: linux
@@ -99,12 +104,3 @@ jobs:
     with:
       tag: ${{ needs.linux.outputs.tag }}
     secrets: inherit
-
-  done:
-    needs: [linux, windows, mac]
-    if: always() && needs.linux.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Remove the request branch
-        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
