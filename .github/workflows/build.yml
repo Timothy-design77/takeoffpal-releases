@@ -79,14 +79,15 @@ jobs:
           mapfile -t files < <(find . -type f \( -name 'TakeoffPal-Linux-x86_64.*' -o -name 'TakeoffPal-Mac-arm64.zip*' -o -name 'TakeoffPal-Setup.exe*' \))
           printf '%s\n' "$HANDOFF_PUBLIC_KEY" > handoff.pem
           mkdir ../handoff && openssl rand -hex 32 | tr -d '\r\n' > key  # a one-time key (no line end, so Windows and Linux agree), itself encrypted to the draft job's key
-          openssl pkeyutl -encrypt -pubin -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key -out "../handoff/$RUNNER_OS.key"
-          tar -cf - "${files[@]}" | openssl enc -aes-256-cbc -pbkdf2 -pass file:key -out "../handoff/$RUNNER_OS.tar"
+          openssl pkeyutl -encrypt -pubin -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key -out ../handoff/key
+          for f in "${files[@]}"; do openssl enc -aes-256-cbc -pbkdf2 -pass file:key -in "$f" -out "../handoff/${f##*/}"; done
           rm key
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ runner.os }}
           if-no-files-found: error
           path: ${{ runner.temp }}/handoff
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -102,28 +103,34 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ needs.linux.outputs.version }}
     outputs:
       tag: ${{ steps.draft.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: ${{ runner.temp }}/handoff
-          merge-multiple: true
-      - name: Decrypt the installers
+          name: Linux
+          path: ${{ runner.temp }}/handoff/Linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: Windows
+          path: ${{ runner.temp }}/handoff/Windows
+      - name: Decrypt exactly the seven release files
         env:
-          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this job reads it; it never touches disk
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this step reads it; it never touches disk
         run: |
           set -eu
-          mkdir "$RUNNER_TEMP/files" && cd "$RUNNER_TEMP/files"
-          for os in Linux Windows; do
-            k="$(openssl pkeyutl -decrypt -inkey <(printf '%s\n' "$HANDOFF_KEY") -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/$os.key")"
-            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$os.tar" | tar -xf -
+          mkdir "$RUNNER_TEMP/files"
+          for f in Linux/TakeoffPal-Linux-x86_64.AppImage Linux/TakeoffPal-Linux-x86_64.AppImage.sha256 \
+                   Linux/TakeoffPal-Linux-x86_64.tar.gz Linux/TakeoffPal-Mac-arm64.zip Linux/TakeoffPal-Mac-arm64.zip.sha256 \
+                   Windows/TakeoffPal-Setup.exe Windows/TakeoffPal-Setup.exe.sha256; do
+            k="$(openssl pkeyutl -decrypt -inkey <(printf '%s\n' "$HANDOFF_KEY") -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/${f%/*}/key")"
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$f" -out "$RUNNER_TEMP/files/${f#*/}"
           done
-      - name: Draft release build-<commit8> with every file (a rerun reuses its own draft)
+      - name: Draft release build-<commit8> with the seven files (a rerun reuses its own draft)
         id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.linux.outputs.version }}
         run: |
           set -eu
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
@@ -134,8 +141,7 @@ jobs:
             gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --title "Takeoff Pal $VERSION (build ${COMMIT:0:8})" \
               --notes "Estimator $COMMIT (r/app-release)"
           fi
-          mapfile -t files < <(find "$RUNNER_TEMP/files" -type f)
-          gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/files/*
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   mac:
