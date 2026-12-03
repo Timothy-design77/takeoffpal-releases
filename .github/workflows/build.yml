@@ -4,6 +4,7 @@ name: Build
 # the ship environment's read key is allowed). Publishes nothing: give the draft its public tag, plain v<version>
 # (gh release edit build-<commit8> --tag v5.x.y), then run Ship as before.
 # The build jobs run Estimator's code with read-only access; only the draft job, which runs none of it, can write.
+# If any job fails, start Build again for the commit (not Re-run failed jobs): the draft job puts the Mac zip back.
 on:
   workflow_dispatch:
     inputs:
