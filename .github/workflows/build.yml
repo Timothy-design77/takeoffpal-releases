@@ -3,6 +3,7 @@ name: Build
 # Estimator's Installers workflow after each merge into r/app-release (workflow_dispatch, main's copy of this file, so
 # the ship environment's read key is allowed). Publishes nothing: give the draft its public tag, plain v<version>
 # (gh release edit build-<commit8> --tag v5.x.y), then run Ship as before.
+# The build jobs run Estimator's code with read-only access; only the draft job, which runs none of it, can write.
 on:
   workflow_dispatch:
     inputs:
@@ -11,12 +12,11 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: build-${{ inputs.commit }}
 
 env:
-  GH_TOKEN: ${{ github.token }}
   COMMIT: ${{ inputs.commit }}
 
 jobs:
@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 60
     environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
     outputs:
-      tag: ${{ steps.estimator.outputs.tag }}
+      version: ${{ steps.estimator.outputs.version }}
     defaults:
       run:
         shell: bash
@@ -43,8 +43,8 @@ jobs:
           rm "$RUNNER_TEMP/estimator-key"
           git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
           git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
-          echo "TAG=build-${COMMIT:0:8}" >> "$GITHUB_ENV" && echo "tag=build-${COMMIT:0:8}" >> "$GITHUB_OUTPUT"
-          echo "VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RUNNER_TEMP/estimator/pyproject.toml")" >> "$GITHUB_ENV"
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$RUNNER_TEMP/estimator/pyproject.toml")"
+          echo "VERSION=$version" >> "$GITHUB_ENV" && echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Python 3.12.14, the build the installers ship
         run: |
@@ -52,23 +52,12 @@ jobs:
           echo "PYTHON=$(uv python find 3.12.14)" >> "$GITHUB_ENV"
       - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
         with:
-          node-version: '24.19.0'
-      - name: npm 11.17.0, the registered npm
-        run: npm install -g --no-audit --no-fund npm@11.17.0
+          node-version: '24.19.0'  # with npm 11.17.0, the registered npm
       - name: Build the installers (Linux and Mac app on Linux; Windows with the repo's own builder on Windows)
         env:
           KIND: ${{ runner.os == 'Windows' && 'windows' || 'unix' }}
         run: '"$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"'
-      - name: Draft release with the Linux files and the Mac app zip
-        if: runner.os == 'Linux'
-        run: |
-          set -eu
-          o="$RUNNER_TEMP/out"
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "Takeoff Pal $VERSION (build ${COMMIT:0:8})" \
-            --notes "Estimator $COMMIT (r/app-release)" \
-            "$o/linux/TakeoffPal-Linux-x86_64.AppImage" "$o/linux/TakeoffPal-Linux-x86_64.AppImage.sha256" \
-            "$o/linux/TakeoffPal-Linux-x86_64.tar.gz" "$o/mac/TakeoffPal-Mac-arm64.zip" "$o/mac/TakeoffPal-Mac-arm64.zip.sha256"
-      - name: Wrap the Windows build with NSIS 3.11 (pinned) and attach TakeoffPal-Setup.exe
+      - name: Wrap the Windows build with NSIS 3.11 (pinned) as TakeoffPal-Setup.exe
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -81,15 +70,22 @@ jobs:
           }
           Expand-Archive "$t\nsis.zip" $t
           Push-Location "$t\out\nsis"
-          & "$t\nsis-3.11\makensis.exe" /V2 /DTESTER "/DBUILD=$t\out\bundle" "/DVERSION=$env:VERSION" "/DOUTDIR=$t" Estimator.nsi
+          & "$t\nsis-3.11\makensis.exe" /V2 /DTESTER "/DBUILD=$t\out\bundle" "/DVERSION=$env:VERSION" "/DOUTDIR=$t\out" Estimator.nsi
           Pop-Location
-          Move-Item "$t\Estimator-Setup-$env:VERSION.exe" "$t\TakeoffPal-Setup.exe"
-          $hash = (Get-FileHash "$t\TakeoffPal-Setup.exe").Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText("$t\TakeoffPal-Setup.exe.sha256", "$hash  TakeoffPal-Setup.exe`n")
-          gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$t\TakeoffPal-Setup.exe" "$t\TakeoffPal-Setup.exe.sha256"
+          Move-Item "$t\out\Estimator-Setup-$env:VERSION.exe" "$t\out\TakeoffPal-Setup.exe"
+          $hash = (Get-FileHash "$t\out\TakeoffPal-Setup.exe").Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$t\out\TakeoffPal-Setup.exe.sha256", "$hash  TakeoffPal-Setup.exe`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/out/linux/TakeoffPal-Linux-x86_64.AppImage*
+            ${{ runner.temp }}/out/linux/TakeoffPal-Linux-x86_64.tar.gz
+            ${{ runner.temp }}/out/mac/TakeoffPal-Mac-arm64.zip*
+            ${{ runner.temp }}/out/TakeoffPal-Setup.exe*
 
   windows:
-    needs: linux  # attaches to the draft the Linux job made
     runs-on: windows-latest
     timeout-minutes: 90
     environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
@@ -98,9 +94,42 @@ jobs:
         shell: bash
     steps: *steps
 
+  draft:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.linux.outputs.version }}
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/files
+          merge-multiple: true
+      - name: Draft release build-<commit8> with every file (a rerun reuses its own draft)
+        id: draft
+        run: |
+          set -eu
+          echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
+          tag="build-${COMMIT:0:8}"
+          if draft=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            test "$draft" = true
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --title "Takeoff Pal $VERSION (build ${COMMIT:0:8})" \
+              --notes "Estimator $COMMIT (r/app-release)"
+          fi
+          mapfile -t files < <(find "$RUNNER_TEMP/files" -type f)
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   mac:
-    needs: linux
+    needs: draft
+    permissions:
+      contents: write
     uses: ./.github/workflows/mac-dmg.yml
     with:
-      tag: ${{ needs.linux.outputs.tag }}
-    secrets: inherit
+      tag: ${{ needs.draft.outputs.tag }}
