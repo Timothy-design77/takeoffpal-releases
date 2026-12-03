@@ -9,6 +9,11 @@ on:
       tag:
         description: Draft release holding TakeoffPal-Mac-arm64.zip and its .sha256
         required: true
+  workflow_call:  # build.yml, once its Linux job has attached the zip
+    inputs:
+      tag:
+        type: string
+        required: true
 
 permissions:
   contents: write
