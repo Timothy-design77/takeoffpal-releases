@@ -1,0 +1,25 @@
+name: Capacity test
+# The D-016 launch-burst gate (.github/capacity_test.py) against an isolated staging deployment. On demand only; it
+# refuses any host not on its reviewed allowlist (empty until L6/L12 stand up staging) and never touches production.
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: 'signups licenses reconnect (blank = all)'
+        required: false
+        default: ''
+
+permissions: {}
+
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - env:
+          CAPACITY_TARGET: ${{ vars.CAPACITY_TARGET }}
+          SCENARIOS: ${{ inputs.scenarios }}
+        run: python3 -I .github/capacity_test.py $SCENARIOS
