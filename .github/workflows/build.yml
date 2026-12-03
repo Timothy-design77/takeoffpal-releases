@@ -39,7 +39,7 @@ jobs:
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git -c core.autocrlf=false clone -q --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
           git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
           git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
