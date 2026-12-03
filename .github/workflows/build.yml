@@ -19,6 +19,10 @@ concurrency: build-${{ inputs.commit }}
 env:
   COMMIT: ${{ inputs.commit }}
 
+defaults:
+  run:
+    shell: bash  # also on Windows (Git Bash); bash -eo pipefail everywhere
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -26,9 +30,6 @@ jobs:
     environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
     outputs:
       version: ${{ steps.estimator.outputs.version }}
-    defaults:
-      run:
-        shell: bash
     steps: &steps  # the Windows job runs these same steps
       - name: Estimator at the commit, which must be on r/app-release
         id: estimator
@@ -87,14 +88,13 @@ jobs:
           name: ${{ runner.os }}
           if-no-files-found: error
           path: ${{ runner.temp }}/handoff
+          retention-days: 1  # read once by the draft job
+          compression-level: 0  # ciphertext does not compress
 
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
     environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
-    defaults:
-      run:
-        shell: bash
     steps: *steps
 
   draft:
