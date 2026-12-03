@@ -18,8 +18,7 @@ permissions:
 
 concurrency: ship
 
-env:
-  GH_TOKEN: ${{ github.token }}
+env:  # GH_TOKEN only where nothing from the draft has run yet: the draft's installer never sees a write token
   TAG: ${{ inputs.tag }}
 
 jobs:
@@ -57,14 +56,21 @@ jobs:
         with:
           node-version: '24.19.0'
       - name: Download the installer from the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -p "$INSTALLER.sha256" -D "$RUNNER_TEMP/in"
+          if [ "$RUNNER_OS" = Linux ]; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
+          fi
           cd "$RUNNER_TEMP/in"
           "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
 
       - name: When latest.json names mac, the DMG must be signed and stapled
         if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           note="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "latest.json")')"
@@ -110,7 +116,6 @@ jobs:
       - name: The Linux .tar.gz holds exactly this AppImage, executable
         if: runner.os == 'Linux'
         run: |
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
           "$PYTHON" -I - "$RUNNER_TEMP/tgz/TakeoffPal-Linux-x86_64.tar.gz" "$RUNNER_TEMP/in/$INSTALLER" <<'EOF'
           import hashlib, sys, tarfile
           with tarfile.open(sys.argv[1], 'r:gz') as archive:
@@ -154,6 +159,8 @@ jobs:
     environment: ship
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
