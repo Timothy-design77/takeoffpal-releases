@@ -4,6 +4,8 @@ name: Ship
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
 # built-in library, save a job and reopen it. Only then does this push the release tag (a tag ruleset lets only the ship
 # environment's deploy key create tags) and publish the draft as Latest (published releases are immutable).
+# The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
+# keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
 on:
   workflow_dispatch:
     inputs:
@@ -62,6 +64,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -eu
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx latest.json; then
+            echo "No update note in the draft; unsigned Mac DMG is allowed"
+            exit 0
+          fi
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
           python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
           import json, sys
@@ -97,6 +103,18 @@ jobs:
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
+      - name: The Linux .tar.gz holds exactly this AppImage, executable
+        if: runner.os == 'Linux'
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
+          "$PYTHON" -I - "$RUNNER_TEMP/tgz/TakeoffPal-Linux-x86_64.tar.gz" "$RUNNER_TEMP/in/$INSTALLER" <<'EOF'
+          import hashlib, sys, tarfile
+          with tarfile.open(sys.argv[1]) as archive:
+              [member] = archive.getmembers()
+              assert member.name == 'TakeoffPal-Linux-x86_64.AppImage' and member.isfile() and member.mode & 0o777 == 0o755, member
+              inside = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+          assert inside == hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest(), 'the .tar.gz holds another AppImage'
+          EOF
       - name: Install, open, save and reopen
         if: runner.os == 'Windows'
         shell: pwsh
@@ -141,9 +159,10 @@ jobs:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
         run: |
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
-          expected="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256 latest.json latest.json.sig"
-          [ "$assets" = "$expected" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files and latest.json(.sig), not: $assets"; exit 1; }
-          # The update note installed builds read must name this release's Windows installer (the app checks the signature).
+          installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
+          [ "$assets" = "$installers" ] || [ "$assets" = "$installers latest.json latest.json.sig" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files, the Linux .tar.gz and optionally latest.json(.sig), not: $assets"; exit 1; }
+          # An update note installed builds read must name this release's Windows installer (the app checks the signature).
+          if [ "$assets" != "$installers" ]; then
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
           python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
           import json, sys
@@ -161,6 +180,7 @@ jobs:
               msha = open(f"{d}/TakeoffPal-Mac-arm64.dmg.sha256").read().split()[0]
               assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
           EOF
+          fi
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/releases-key" && chmod 600 "$RUNNER_TEMP/releases-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/releases-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
