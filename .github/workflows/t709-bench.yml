@@ -1,9 +1,11 @@
-name: T-709 bench (Mac)
+name: T-709 bench (Mac, Windows)
 # Takeoff Pal BEFORE (the app in Chrome) and AFTER (its own Qt WebEngine window), installed from release DMGs on one
 # runner and measured by .github/bench/bench.mjs, interleaved (B,A,B,A...): startup cold and warm, sheet opens, 50
 # counts, 20 runs, zoom and pan frames, process-tree memory, download and installed size. Synthetic fixtures only. The
 # harness it drives (Estimator's journeys helpers) comes from the draft release t709-bench-harness, never from this repo.
 # Results (JSON numbers only) are uploaded as artifacts. Tags: .github/bench/tags.env, or the dispatch inputs.
+# Windows (WINDOWS=true): the same on one windows-latest runner, BEFORE in Edge and AFTER in its own window, each from
+# its Setup.exe's payload (what the installer copies; the installer itself is not run).
 on:
   push:
     branches: [t709-bench]
@@ -26,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runners: ${{ steps.c.outputs.runners }}
+      windows: ${{ steps.c.outputs.windows }}
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -34,8 +37,10 @@ jobs:
           . .github/bench/tags.env
           r='${{ inputs.runners }}'; [ -n "$r" ] || r="$RUNNERS"
           echo "runners=$r" >> "$GITHUB_OUTPUT"
+          echo "windows=${WINDOWS:-false}" >> "$GITHUB_OUTPUT"
   bench:
     needs: config
+    if: needs.config.outputs.runners != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +99,61 @@ jobs:
         if: always()
         with:
           name: bench-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/res/**/*.json
+            ${{ runner.temp }}/res/**/*.txt
+          retention-days: 30
+
+  bench-windows:
+    needs: config
+    if: needs.config.outputs.windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - name: Builds (each Setup.exe's payload, $PLUGINSDIR/build, as the installer copies it)
+        run: |
+          set -eu
+          . .github/bench/tags.env
+          BEFORE_TAG="${{ inputs.before_tag }}"; BEFORE_TAG="${BEFORE_TAG:-$BEFORE}"
+          AFTER_TAG="${{ inputs.after_tag }}"; AFTER_TAG="${AFTER_TAG:-$AFTER}"
+          T="$(cygpath -m "$RUNNER_TEMP")"; mkdir -p "$T/h" "$T/res"
+          gh release download t709-bench-harness -R "$R" -p estimator-journeys.tar -D "$T/h"
+          tar xf "$T/h/estimator-journeys.tar" -C "$T/h"
+          echo '[]' > "$T/builds.json"
+          for which in before after; do
+            tag=$BEFORE_TAG; engine=browser; [ $which = after ] && tag=$AFTER_TAG && engine=$AFTER_ENGINE
+            out="$T/res/$which-windows"; mkdir -p "$out"; echo "$tag" > "$out/TAG.txt"
+            gh release download "$tag" -R "$R" -p TakeoffPal-Setup.exe -p TakeoffPal-Setup.exe.sha256 -D "$T/dl-$which"
+            (cd "$T/dl-$which" && sha256sum -c TakeoffPal-Setup.exe.sha256)
+            7z x -y -o"$T/x-$which" "$T/dl-$which/TakeoffPal-Setup.exe" '$PLUGINSDIR/build/*' > /dev/null
+            mkdir -p "$T/inst/$which"; mv "$T/x-$which/\$PLUGINSDIR/build" "$T/inst/$which/build"
+            node .github/bench/bench.mjs sizes --download "$T/dl-$which/TakeoffPal-Setup.exe" --installed "$T/inst/$which/build" --out "$out"
+            b="$T/inst/$which/build"
+            node -e 'const fs=require("fs"),[f,label,b,engine,out]=process.argv.slice(1),a=JSON.parse(fs.readFileSync(f));
+              a.push({label,python:b+"/runtime/python.exe",app:b+"/app",frontend:b+"/frontend",engine,out,
+                browser:"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"});fs.writeFileSync(f,JSON.stringify(a))' \
+              "$T/builds.json" "$which-windows" "$b" "$engine" "$out"
+          done
+          cat "$T/builds.json"
+          powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Select-Object -ExpandProperty Name; (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; [Environment]::OSVersion.VersionString"
+      - name: Bench (interleaved; Windows has no file-cache drop)
+        run: |
+          set -eu
+          . .github/bench/tags.env
+          T="$(cygpath -m "$RUNNER_TEMP")"
+          node .github/bench/bench.mjs run --builds "$T/builds.json" --estimator "$T/h/estimator" --work "$T/w" \
+            --runs "$RUNS" --max-cpu 40 --max-wait 60 --run-timeout 20 2>&1 | grep -v -i 'session='
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-windows-latest
           path: |
             ${{ runner.temp }}/res/**/*.json
             ${{ runner.temp }}/res/**/*.txt

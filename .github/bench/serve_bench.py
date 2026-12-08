@@ -13,7 +13,11 @@ from pathlib import Path
 
 if '--app-window' in sys.argv:
     app = Path(os.environ['ESTIMATOR_APP_ROOT'])
-    launch = next(p for p in (app / 'launch.pyc', app / 'launch.py') if p.is_file())
+    launch = next((p for p in (app / 'launch.pyc', app / 'launch.py') if p.is_file()), None)
+    if launch is None:  # a source checkout (ESTIMATOR_APP_ROOT = the repository): its launcher, as `-m` would run it
+        sys.path[:0] = [str(app / 'src')]
+        from estimator.application.launcher import main
+        sys.exit(main(sys.argv[1:]))
     sys.argv = [str(launch), *sys.argv[1:]]
     runpy.run_path(str(launch), run_name='__main__')
 else:
