@@ -240,6 +240,9 @@ def hit(win, n):
 
 def click_node(win, n, what=''):
     at = hit(win, n)
+    if at is None and n['AXRole'] == 'AXMenuItem' and center(n):  # Qt's page menus answer no hit test: click the item
+        log(f'{what or label(n)!r}: no hit test answer for a menu item; clicking its place')
+        at = center(n)
     if at is None:
         log(f'cannot click {what or label(n)!r}: covered or off screen')
         return False
