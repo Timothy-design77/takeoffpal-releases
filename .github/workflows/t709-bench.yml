@@ -125,7 +125,7 @@ jobs:
           AFTER_TAG="${{ inputs.after_tag }}"; AFTER_TAG="${AFTER_TAG:-$AFTER}"
           T="$(cygpath -m "$RUNNER_TEMP")"; mkdir -p "$T/h" "$T/res"
           gh release download t709-bench-harness -R "$R" -p estimator-journeys.tar -D "$T/h"
-          tar xf "$T/h/estimator-journeys.tar" -C "$T/h"
+          (cd "$T/h" && tar xf estimator-journeys.tar)  # Git Bash tar reads "D:/..." as a remote host
           echo '[]' > "$T/builds.json"
           for which in before after; do
             tag=$BEFORE_TAG; engine=browser; [ $which = after ] && tag=$AFTER_TAG && engine=$AFTER_ENGINE
