@@ -276,7 +276,7 @@ def dump(win, name):
 def badges(win):
     """The takeoff's tallies the window shows: each top-bar tab's number and the total."""
     return {name_of(e): value(e) for e in win.w.descendants() if kind(e) == 'Button'
-            and name_of(e).split(' ')[0] in ('Review', 'Price', 'Sheets', 'Total')}
+            and re.split(r'[ ,]', name_of(e))[0] in ('Review', 'Price', 'Sheets', 'Total')}
 
 
 def job_button(win, name, seconds=5):
@@ -362,7 +362,8 @@ def main():
     keyboard.send_keys('{ESC}')
     placed = badges(win)
     shot('count-placed', f'one count placed on the sheet (badges {before} -> {placed})')
-    if not check('placing a count changes the takeoff', placed != before, f'{before} -> {placed}'):
+    has_total = lambda b: any(k.startswith('Total') for k in b)
+    if not check('placing a count changes the takeoff', has_total(placed) and placed != before, f'{before} -> {placed}'):
         dump(win, 'count-placed')
     files = sorted((Path.home() / 'Estimator Projects').glob('*.sqlite'), key=lambda p: p.stat().st_mtime)
     log('job files: ' + ', '.join(p.name for p in files))
