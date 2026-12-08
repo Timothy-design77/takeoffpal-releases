@@ -1,0 +1,97 @@
+name: Own window proof (T-709)
+# Takeoff Pal opens in its own window on the OS web engine (WKWebView, WebView2, Qt WebEngine), never a browser: each
+# installer of one release, installed on a fresh GitHub runner and driven as an estimator would, by real clicks and
+# keys on what the OS accessibility tree shows of the window (.github/own-window/). Screenshots and short text logs only.
+on:
+  push:
+    branches: [t709-own-window-proof]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose installers to test (a draft is allowed)
+        required: false
+        default: ''
+
+permissions:
+  contents: write  # Only to read a draft release's assets.
+
+env:
+  TAG: ${{ inputs.tag || 'v5.2.0-rc-d7985bcb' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, installer: TakeoffPal-Mac-arm64.dmg, driver: mac.py}
+          - {os: windows-latest, installer: TakeoffPal-Setup.exe, driver: windows.py}
+          - {os: ubuntu-latest, installer: TakeoffPal-Linux-x86_64.AppImage, driver: linux.py}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      INSTALLER: ${{ matrix.installer }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # the app under test runs here; it must find no token
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -D "$RUNNER_TEMP/in"
+          about=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json name,body -q '.name + " " + .body')
+          commit=$(grep -oE '\b[0-9a-f]{40}\b' <<<"$about" | head -n 1 || true)
+          echo "ESTIMATOR_COMMIT=${commit:-${TAG##*-}}" >> "$GITHUB_ENV"
+          echo "Testing $INSTALLER of $TAG (Estimator ${commit:-${TAG##*-}})"
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -eux
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
+          app=$(find "$RUNNER_TEMP/m" -maxdepth 1 -name '*.app' | head -n 1)
+          ditto "$app" "/Applications/Takeoff Pal.app"; hdiutil detach "$RUNNER_TEMP/m"
+          xattr -dr com.apple.quarantine "/Applications/Takeoff Pal.app" || true
+          python -m pip install -q pyobjc-framework-ApplicationServices==11.1 pyobjc-framework-Quartz==11.1
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $code = (Start-Process "$env:RUNNER_TEMP\in\$env:INSTALLER" -ArgumentList '/S' -Wait -PassThru).ExitCode
+          if ($code -ne 0) { throw "Setup /S exited $code" }
+          Get-Process | Where-Object { $_.Path -like "$env:LOCALAPPDATA\Programs\Estimator\*" } | Stop-Process -Force
+          python -m pip install -q pywinauto==0.6.9 psutil==7.0.0 pillow==11.3.0
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xdotool x11-utils scrot libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libnss3 libegl1 > /dev/null
+      - name: Drive the installed app
+        env:
+          TAKEOFFPAL_BETA_KEY: ${{ runner.os != 'Linux' && secrets.TAKEOFFPAL_BETA_KEY || '' }}
+        run: |
+          cd .github/own-window
+          if [ "$RUNNER_OS" = Linux ]; then
+            Xvfb :99 -screen 0 1920x1080x24 & export DISPLAY=:99; sleep 3
+            python linux.py "$RUNNER_TEMP/proof" "$RUNNER_TEMP/in/$INSTALLER"
+          else
+            python "${{ matrix.driver }}" "$RUNNER_TEMP/proof"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/proof/*.jpg
+            ${{ runner.temp }}/proof/*.txt
+            ${{ runner.temp }}/proof/*.log
+            ${{ runner.temp }}/proof/*.md
+          retention-days: 30
