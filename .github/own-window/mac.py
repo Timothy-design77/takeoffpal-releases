@@ -384,14 +384,14 @@ def settings(win, phase, done, job=None):
         dump(win.page(), f'{phase}-logo-menu')
         press(ESCAPE)
         return
-    nav = win.find(lambda n: n['AXDescription'] == 'Settings sections', 15)
+    nav = win.find(lambda n: label(n) == 'Settings sections', 15)
     check(f'{phase}: the logo menu opens Settings', nav is not None)
     sections = []
     if nav is not None:
         start = win.page()
         inside = False
         for n in start:
-            if n['AXDescription'] == 'Settings sections':
+            if label(n) == 'Settings sections':
                 inside, depth = True, n['depth']
                 continue
             if inside and n['depth'] <= depth:
@@ -500,7 +500,7 @@ def agree_and_unlock(win):
     if agree is None or not click_node(win, agree, 'Agree and start'):
         dump(win.page(), 'agreement')
         return False
-    field = win.find(lambda n: n['AXSubrole'] == 'AXSecureTextField' or n['AXDescription'] == 'License key', 60)
+    field = win.find(lambda n: n['AXSubrole'] == 'AXSecureTextField' or label(n) == 'License key', 60)
     if not check('Agree and start leads to the license key', field is not None):
         dump(win.page(), 'license')
         return False
