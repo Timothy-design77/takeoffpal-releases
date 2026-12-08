@@ -525,6 +525,12 @@ def agree_and_unlock(win):
     return welcome is not None
 
 
+def badges(win):
+    """The takeoff's tallies the window shows: each top-bar tab's number and the total."""
+    return {label(n): n['AXValue'] for n in win.page() if n['AXRole'] == 'AXButton'
+            and (label(n) in ('Review', 'Price', 'Sheets') or label(n).startswith('Total'))}
+
+
 def job_button(win, name, seconds=5):
     """The Job menu's button, which shows the open job's name."""
     return win.find(lambda n: n['AXRole'] in ('AXPopUpButton', 'AXMenuButton') and name in (text_of(n, 'AXTitle'), text_of(n, 'AXValue')),
@@ -579,8 +585,12 @@ def main():
 
     # Job > Open job: the Open panel, cancelled.
     click_node(win, job_button(win, name, 10), 'the Job menu')
+    time.sleep(1.0)
+    shot('job-menu-clicked', 'right after clicking the Job menu (is the menu open?)')
     item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
     check('the Job menu shows Open job', item is not None)
+    if item is None:
+        dump(win.page(), 'job-menu')
     if item is not None:
         click_node(win, item, 'Open job')
         panel = wait(win.open_panel, 20, 1)
@@ -590,24 +600,31 @@ def main():
         check('Cancel closes the panel and the job stays open', wait(lambda: not win.open_panel(), 10, 1)
               and job_button(win, name) is not None)
 
-    # The estimator's change: rename the job from its menu; it saves; quit; relaunch; reopen it; the change held.
-    renamed = f'{name} renamed'
-    click_node(win, job_button(win, name, 10), 'the Job menu')
-    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Rename'), 10)
-    if not check('the Job menu shows Rename, enabled', item is not None and item['AXEnabled']):
-        dump(win.page(), 'job-menu-rename')
-    if item is not None and click_node(win, item, 'Rename'):
-        time.sleep(1.0)
-        press(0, CMD)  # select all, then the new name
-        type_text(renamed)
-        press(RETURN)
-    held = job_button(win, renamed, 30)
-    time.sleep(3)
-    shot('job-renamed', f"the job renamed to '{renamed}' from Job > Rename")
-    check('Job > Rename changes the job name', held is not None)
+    # The estimator's change: one count of a library part placed on the sheet; it saves; quit; relaunch; reopen; it held.
+    press(ESCAPE)
+    box = win.main()
+    stage = (box['AXPosition'].x + box['AXSize'].width * 0.4, box['AXPosition'].y + box['AXSize'].height * 0.55)
+    before = badges(win)
+    click(*stage)  # the sheet has the keys (the Select tool: a click on empty sheet selects nothing)
+    time.sleep(0.5)
+    type_text('/')
+    time.sleep(1.0)
+    type_text('receptacle')
+    time.sleep(5)
+    shot('parts-search', "the Parts search (/) for 'receptacle'")
+    press(RETURN)  # the first row: armed to place
+    time.sleep(2)
+    shot('part-armed', 'the part armed to place')
+    click(*stage)
+    time.sleep(4)
+    press(ESCAPE)
+    placed = badges(win)
+    shot('count-placed', f'one count placed on the sheet (badges {before} -> {placed})')
+    if not check('placing a count changes the takeoff', placed != before, f'{before} -> {placed}'):
+        dump(win.page(), 'count-placed')
     files = sorted(Path.home().glob('Estimator Projects/*.sqlite'), key=lambda p: p.stat().st_mtime)
     log('job files: ' + ', '.join(p.name for p in files))
-    saved = next((p for p in reversed(files) if p.stem == renamed), files[-1] if files else None)
+    saved = next((p for p in reversed(files) if p.stem == name), files[-1] if files else None)
     check('the job is saved as a file in Estimator Projects', saved is not None and saved.exists(), str(saved))
     quit_app(win, 1)
 
@@ -623,9 +640,12 @@ def main():
         shot('open-saved-job-panel', 'Open saved job: the macOS Open panel')
         if check('Open saved job opens the macOS Open panel', panel):
             check('the Open panel closes on Open', go_to(win, saved, 'open-saved-job'))
-        reopened = job_button(win, renamed, 90)
-        shot('job-reopened', f"the saved job '{renamed}' reopened through the Open panel")
-        check('the chosen job opens, with the change held', reopened is not None, f'expected {renamed!r}')
+        reopened = job_button(win, name, 90)
+        time.sleep(5)
+        shot('job-reopened', f"the saved job '{name}' reopened through the Open panel, its count on the sheet")
+        after = badges(win)
+        check('the chosen job opens, with the placed count held', reopened is not None and after == placed != before,
+              f'placed {placed}, reopened {after}')
         if reopened is None:
             dump(win.page(), 'reopened')
     check('no browser started at any point', not watch.seen, '; '.join(watch.seen.values()) or 'none')
