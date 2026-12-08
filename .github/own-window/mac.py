@@ -103,9 +103,12 @@ def label(n):
 
 
 def center(n):
+    """Where a click lands: the middle; a check box's box, at its left (its frame spans its label and links)."""
     p, s = n.get('AXPosition'), n.get('AXSize')
     if p is None or s is None or s.width < 2 or s.height < 2:
         return None
+    if n.get('AXRole') in ('AXCheckBox', 'AXRadioButton'):
+        return p.x + min(8, s.width / 2), p.y + s.height / 2
     return p.x + s.width / 2, p.y + s.height / 2
 
 
@@ -275,7 +278,8 @@ def is_dropdown(n):
 
 
 def is_menu_button(n):
-    return n['AXRole'] in ('AXButton', 'AXMenuButton') and n['AXExpanded'] is False
+    """A button that opens a menu without aria-haspopup (a panel's More menu, named '... menu')."""
+    return n['AXRole'] == 'AXMenuButton' or n['AXRole'] == 'AXButton' and re.search(r' menu$', label(n), re.I)
 
 
 def menuish(nodes):

@@ -13,6 +13,7 @@ results, shots = [], []
 
 def redact(text):
     text = re.sub(r'(session|attempt)=[^&\s"\'<>]+', r'\1=[redacted]', str(text))
+    text = re.sub(r'[​-‏⁠﻿]+', '', text)  # a page title's invisible marks
     return text.replace(KEY, '***') if KEY else text
 
 
