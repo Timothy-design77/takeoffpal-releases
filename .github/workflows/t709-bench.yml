@@ -1,0 +1,100 @@
+name: T-709 bench (Mac)
+# Takeoff Pal BEFORE (the app in Chrome) and AFTER (its own Qt WebEngine window), installed from release DMGs on one
+# runner and measured by .github/bench/bench.mjs, interleaved (B,A,B,A...): startup cold and warm, sheet opens, 50
+# counts, 20 runs, zoom and pan frames, process-tree memory, download and installed size. Synthetic fixtures only. The
+# harness it drives (Estimator's journeys helpers) comes from the draft release t709-bench-harness, never from this repo.
+# Results (JSON numbers only) are uploaded as artifacts. Tags: .github/bench/tags.env, or the dispatch inputs.
+on:
+  push:
+    branches: [t709-bench]
+    paths: ['.github/bench/**', '.github/workflows/t709-bench.yml']
+  workflow_dispatch:
+    inputs:
+      before_tag: {description: 'BEFORE release tag (blank: tags.env)', required: false, default: ''}
+      after_tag: {description: 'AFTER release tag (blank: tags.env)', required: false, default: ''}
+      runners: {description: 'JSON list of runners (blank: tags.env)', required: false, default: ''}
+
+permissions:
+  contents: write  # only to read draft release assets
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.c.outputs.runners }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - id: c
+        run: |
+          . .github/bench/tags.env
+          r='${{ inputs.runners }}'; [ -n "$r" ] || r="$RUNNERS"
+          echo "runners=$r" >> "$GITHUB_OUTPUT"
+  bench:
+    needs: config
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.config.outputs.runners) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - name: Builds, installed (DMG -> app folder, as a user drags it to Applications)
+        run: |
+          set -eu
+          . .github/bench/tags.env
+          BEFORE_TAG="${{ inputs.before_tag }}"; BEFORE_TAG="${BEFORE_TAG:-$BEFORE}"
+          AFTER_TAG="${{ inputs.after_tag }}"; AFTER_TAG="${AFTER_TAG:-$AFTER}"
+          if [ "$(uname -m)" = arm64 ]; then arch=arm64; else arch=x64; fi
+          T="$RUNNER_TEMP"; mkdir -p "$T/h" "$T/res"
+          gh release download t709-bench-harness -R "$R" -p estimator-journeys.tar -D "$T/h"
+          tar xf "$T/h/estimator-journeys.tar" -C "$T/h"
+          echo '[]' > "$T/builds.json"
+          for which in before after; do
+            tag=$BEFORE_TAG; engine=browser; [ $which = after ] && tag=$AFTER_TAG && engine=$AFTER_ENGINE
+            dmg="TakeoffPal-Mac-$arch.dmg"
+            out="$T/res/$which-mac-$arch"; mkdir -p "$out"
+            if [ -z "$tag" ] || ! gh release view "$tag" -R "$R" --json assets -q '.assets[].name' | grep -qx "$dmg"; then
+              echo "none: release ${tag:-(none)} has no $dmg (no $which build for $arch)" | tee "$out/NONE.txt"; continue
+            fi
+            echo "$tag" > "$out/TAG.txt"
+            gh release download "$tag" -R "$R" -p "$dmg" -D "$T/dl-$which"
+            hdiutil attach -nobrowse -readonly -mountpoint "$T/m-$which" "$T/dl-$which/$dmg" > /dev/null
+            mkdir -p "$T/inst/$which"; ditto "$T/m-$which/Takeoff Pal.app" "$T/inst/$which/Takeoff Pal.app"; hdiutil detach "$T/m-$which" > /dev/null
+            xattr -dr com.apple.quarantine "$T/inst/$which/Takeoff Pal.app" || true
+            node .github/bench/bench.mjs sizes --download "$T/dl-$which/$dmg" --installed "$T/inst/$which/Takeoff Pal.app" --out "$out"
+            b="$T/inst/$which/Takeoff Pal.app/Contents/Resources/bundle"
+            node -e 'const fs=require("fs"),[f,label,b,engine,out]=process.argv.slice(1),a=JSON.parse(fs.readFileSync(f));
+              a.push({label,python:b+"/runtime/bin/python3",app:b+"/app",frontend:b+"/frontend",engine,out,
+                browser:"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"});fs.writeFileSync(f,JSON.stringify(a))' \
+              "$T/builds.json" "$which-mac-$arch" "$b" "$engine" "$out"
+          done
+          cat "$T/builds.json"
+          sysctl -n machdep.cpu.brand_string; sysctl -n hw.memsize; sw_vers
+      - name: Bench (interleaved; cold launches purge the file cache)
+        run: |
+          set -eu
+          . .github/bench/tags.env
+          T="$RUNNER_TEMP"
+          [ "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).length)' "$T/builds.json")" -gt 0 ] || { echo 'no builds'; exit 0; }
+          node .github/bench/bench.mjs run --builds "$T/builds.json" --estimator "$T/h/estimator" --work "$T/w" \
+            --runs "$RUNS" --drop-caches 'sudo purge' --max-load "$MAX_LOAD" --max-wait 60 2>&1 | grep -v -i 'session='
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/res/**/*.json
+            ${{ runner.temp }}/res/**/*.txt
+          retention-days: 30
