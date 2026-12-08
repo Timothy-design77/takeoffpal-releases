@@ -162,8 +162,8 @@ class Window:
             return []
         nodes = walk(main['el'])
         webs = [n for n in nodes if n['AXRole'] == 'AXWebArea']
-        if not webs:
-            return []
+        if not webs:  # T-709: Qt WebEngine's page may show no AXWebArea; then the whole window is the page
+            return nodes
         first = nodes.index(webs[0])
         return [n for n in nodes[first:] if n['depth'] > webs[0]['depth'] or n is webs[0]]
 
@@ -540,6 +540,8 @@ def main():
     win = launch(watch, 1)
     if win is None or not ready(win):
         check('the app page shows in a window', False, describe(windows()))
+        if win is not None:
+            dump(walk(win.app), 'not-ready')
         finish('macOS')
     win.front()
     if not agree_and_unlock(win):
