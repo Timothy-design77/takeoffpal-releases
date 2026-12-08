@@ -1,6 +1,7 @@
 """T-709 own-window proof on Windows, driving the installed Takeoff Pal as an estimator would: real mouse clicks and
-key presses on what UI Automation shows of its window (WebView2 exposes the page). Usage: python windows.py <proof folder>;
-Setup has already installed it; TAKEOFFPAL_BETA_KEY unlocks it."""
+key presses on what UI Automation shows of its window (Qt WebEngine exposes the page). Usage: python windows.py <proof
+folder>; Setup has already installed it; TAKEOFFPAL_BETA_KEY unlocks it. The estimator's round trip: agree, unlock, a job
+from a made-up plan, one count placed, quit, relaunch, Open saved job, the count held; no browser or WebView2 ever."""
 import os
 import re
 import subprocess
@@ -19,7 +20,7 @@ from proofkit import KEY, OUT, check, finish, log, plan_pdf, record_shot, redact
 
 ROOT = Path(os.environ['LOCALAPPDATA']) / 'Programs' / 'Estimator' / 'versions'
 LINK = Path(os.environ['APPDATA']) / 'Microsoft' / 'Windows' / 'Start Menu' / 'Programs' / 'Takeoff Pal.lnk'
-BROWSERS = {'msedge.exe', 'chrome.exe', 'firefox.exe', 'brave.exe', 'iexplore.exe', 'opera.exe'}
+BROWSERS = {'msedge.exe', 'msedgewebview2.exe', 'chrome.exe', 'firefox.exe', 'brave.exe', 'iexplore.exe', 'opera.exe'}
 uia = IUIA()
 
 
@@ -37,9 +38,13 @@ class BrowserWatch(threading.Thread):
 
     def run(self):
         while True:
-            for p in psutil.process_iter(['name']):
-                if (p.info['name'] or '').lower() in BROWSERS and p.pid not in self.before:
-                    self.seen.setdefault(p.pid, p.info['name'])
+            for p in psutil.process_iter(['name', 'ppid']):
+                if (p.info['name'] or '').lower() in BROWSERS and p.pid not in self.before and p.pid not in self.seen:
+                    try:
+                        parent = psutil.Process(p.info['ppid']).name()
+                    except psutil.Error:
+                        parent = '?'
+                    self.seen[p.pid] = f"{p.info['name']} (pid {p.pid}, parent {parent})"
             time.sleep(0.5)
 
 
@@ -236,7 +241,7 @@ def pick(dialog, path, what):
     return wait(lambda: picker(1) is None, 20, 1)
 
 
-def launch(watch):
+def launch(watch, attempt):
     before = set(app_pids())
     os.startfile(str(LINK))
     own = wait(lambda: [r for r in top_windows() if 'Takeoff Pal' in r[1] and 'Setup' not in r[1]
@@ -246,10 +251,10 @@ def launch(watch):
     log(f'windows: {describe(top_windows())}')
     helpers = sorted({p.info['name'] for p in psutil.process_iter(['name']) if 'webview2' in (p.info['name'] or '').lower()})
     log(f'WebView2 processes: {helpers}')
-    shot('launch', 'launch from the Start menu shortcut: the screen')
-    check("its own window, owned by the app's process (pythonw under Programs\\Estimator)", own,
+    shot(f'launch-{attempt}', f'launch {attempt} from the Start menu shortcut: the screen')
+    check(f"launch {attempt}: its own window, owned by the app's process (pythonw under Programs\\Estimator)", own,
           describe(own or shown or top_windows()))
-    check('no browser started (msedgewebview2.exe is the window engine, expected)', not watch.seen,
+    check(f'launch {attempt}: no browser or WebView2 started', not watch.seen and not helpers,
           '; '.join(watch.seen.values()) or 'none')
     target = (own or shown or [None])[0]
     return Window(target[0]) if target else None
@@ -259,11 +264,44 @@ def escape_keys(text):
     return ''.join('{%s}' % ch if ch in '+^%~(){}[]' else ch for ch in text)
 
 
+def dump(win, name):
+    lines = []
+    for e in win.w.descendants():
+        lines.append(f'{kind(e)} name={name_of(e)!r} value={str(value(e))[:80]!r}')
+    file = 'uia-' + re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')[:80] + '.txt'
+    (OUT / file).write_text(redact('\n'.join(lines)) + '\n', encoding='utf-8')
+    log(f'UIA dump {file} ({len(lines)} elements)')
+
+
+def badges(win):
+    """The takeoff's tallies the window shows: each top-bar tab's number and the total."""
+    return {name_of(e): value(e) for e in win.w.descendants() if kind(e) == 'Button'
+            and name_of(e).split(' ')[0] in ('Review', 'Price', 'Sheets', 'Total')}
+
+
+def job_button(win, name, seconds=5):
+    """The Job menu's button, which shows the open job's name."""
+    return win.find(lambda e: kind(e) in ('Button', 'MenuItem', 'SplitButton', 'ComboBox')
+                    and (name_of(e).startswith(name) or value(e) == name), seconds)
+
+
+def quit_app(win, attempt):
+    """Close the window (Alt+F4), as an estimator quits on Windows: every Takeoff Pal process ends."""
+    win.front()
+    keyboard.send_keys('%{F4}')
+    gone = wait(lambda: not app_pids(), 60, 1)
+    check(f'quit {attempt}: closing the window ends every Takeoff Pal process', gone,
+          'still running: ' + ', '.join(map(str, app_pids())))
+    for pid in app_pids():
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True)
+
+
 def main():
     plan = plan_pdf(Path.home() / 'T709 plans' / 'Proof Plan.pdf')
     watch = BrowserWatch()
     watch.start()
-    win = launch(watch)
+    log(f'browsers running before launch: {len(watch.before)}')
+    win = launch(watch, 1)
     if win is None:
         finish('Windows')
     win.front()
@@ -279,9 +317,12 @@ def main():
             keyboard.send_keys(escape_keys(KEY), with_spaces=True, pause=0.01)
             shot('license-key', 'the license key typed (shown as dots) in the app window')
             keyboard.send_keys('{ENTER}')
+    else:
+        dump(win, 'agreement')
     welcome = win.button('Choose plans', 90)
     shot('welcome', 'unlocked: the New job screen (Choose plans, Open saved job)')
     if not check('the key unlocks Takeoff Pal: the New job screen shows', welcome is not None):
+        dump(win, 'unlock')
         finish('Windows')
 
     exercise(win, 'no job', set())
@@ -291,33 +332,65 @@ def main():
     shot('choose-plans-picker', 'Choose plans: the Windows Open dialog')
     if check('Choose plans opens the Windows Open dialog', dialog is not None):
         pick(dialog, plan, 'choose-plans')
-    name = plan.stem
-    job = win.find(lambda e: kind(e) in ('Button', 'MenuItem') and name_of(e).startswith(name), 120)
+    name = plan.stem  # Choose plans names the job after the first plan
+    job = job_button(win, name, 120)
     shot('job-created', 'the new job from Proof Plan.pdf, open in the window')
     if not check('a new job opens from the chosen plan', job is not None, name):
+        dump(win, 'job-created')
         finish('Windows')
     time.sleep(5)
     exercise(win, 'job open', set())
 
-    # Close the job, then Open saved job: the Windows picker, the job file, the job opens.
-    click(win.find(lambda e: kind(e) in ('Button', 'MenuItem') and name_of(e).startswith(name), 10), 'the Job menu')
-    close = win.find(lambda e: kind(e) == 'MenuItem' and name_of(e).startswith('Close job'), 10)
-    click(close, 'Close job') if close else None
-    opener = win.button('Open saved job', 60)
-    shot('job-closed', 'Job > Close job: back on the New job screen, Open saved job visible')
+    # The estimator's change: one count of a library part placed on the sheet; it saves; quit; relaunch; reopen; it held.
+    keyboard.send_keys('{ESC}')
+    r = win.w.rectangle()
+    stage = (r.left + int(r.width() * 0.4), r.top + int(r.height() * 0.55))
+    before = badges(win)
+    mouse.click(coords=stage)  # the sheet has the keys (the Select tool: a click on empty sheet selects nothing)
+    time.sleep(0.5)
+    keyboard.send_keys('/')
+    time.sleep(1.0)
+    keyboard.send_keys('receptacle')
+    time.sleep(5)
+    shot('parts-search', "the Parts search (/) for 'receptacle'")
+    keyboard.send_keys('{ENTER}')  # the first row: armed to place
+    time.sleep(2)
+    shot('part-armed', 'the part armed to place')
+    mouse.click(coords=stage)
+    time.sleep(4)
+    keyboard.send_keys('{ESC}')
+    placed = badges(win)
+    shot('count-placed', f'one count placed on the sheet (badges {before} -> {placed})')
+    if not check('placing a count changes the takeoff', placed != before, f'{before} -> {placed}'):
+        dump(win, 'count-placed')
     files = sorted((Path.home() / 'Estimator Projects').glob('*.sqlite'), key=lambda p: p.stat().st_mtime)
-    if check('Open saved job is visible after closing the job', opener is not None) and files:
+    log('job files: ' + ', '.join(p.name for p in files))
+    saved = next((p for p in reversed(files) if p.stem == name), files[-1] if files else None)
+    check('the job is saved as a file in Estimator Projects', saved is not None and saved.exists(), str(saved))
+    quit_app(win, 1)
+
+    win = launch(watch, 2)
+    if win is None:
+        finish('Windows')
+    win.front()
+    opener = win.button('Open saved job', 60)
+    shot('relaunch-welcome', 'relaunch: the New job screen with Open saved job')
+    if check('relaunch: Open saved job is visible', opener is not None) and saved is not None:
         click(opener, 'Open saved job')
         dialog = picker()
         shot('open-saved-job-picker', 'Open saved job: the Windows Open dialog')
         if check('Open saved job opens the Windows Open dialog', dialog is not None):
-            pick(dialog, files[-1], 'open-saved-job')
-        job = win.find(lambda e: kind(e) in ('Button', 'MenuItem') and name_of(e).startswith(name), 90)
-        shot('job-reopened', f"the saved job '{name}' opened through the Windows Open dialog")
-        check('the chosen job opens', job is not None, str(files[-1].name))
+            check('the Open dialog closes on Open', pick(dialog, saved, 'open-saved-job'))
+        reopened = job_button(win, name, 90)
+        time.sleep(5)
+        after = badges(win)
+        shot('job-reopened', f"the saved job '{name}' reopened through the Open dialog, its count on the sheet")
+        check('the chosen job opens, with the placed count held', reopened is not None and after == placed != before,
+              f'placed {placed}, reopened {after}')
+        if reopened is None:
+            dump(win, 'reopened')
     check('no browser started at any point', not watch.seen, '; '.join(watch.seen.values()) or 'none')
-    for pid in app_pids():
-        subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True)
+    quit_app(win, 2)
     finish('Windows')
 
 
