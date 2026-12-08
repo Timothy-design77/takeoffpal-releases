@@ -311,12 +311,13 @@ def main():
         click(box, 'I agree')
         agree = win.find(lambda e: kind(e) == 'Button' and name_of(e) == 'Agree and start' and enabled(e), 20)
         click(agree, 'Agree and start') if agree else None
-        field = win.find(lambda e: kind(e) == 'Edit' and name_of(e) == 'License key', 60)
+        unlock = win.button('Unlock', 60)  # Qt names the key box by its label only: it is the Edit beside Unlock
+        field = unlock and win.find(lambda e: kind(e) == 'Edit' and name_of(e) in ('', 'License key'), 5)
         if check('Agree and start leads to the license key', field is not None):
             click(field, 'License key')
             keyboard.send_keys(escape_keys(KEY), with_spaces=True, pause=0.01)
             shot('license-key', 'the license key typed (shown as dots) in the app window')
-            keyboard.send_keys('{ENTER}')
+            click(unlock, 'Unlock')
     else:
         dump(win, 'agreement')
     welcome = win.button('Choose plans', 90)
