@@ -228,10 +228,11 @@ def hit(win, n):
     if at is None:
         return None
     err, under = AX.AXUIElementCopyElementAtPosition(win.app, at[0], at[1], None)
+    same = lambda m: (m['AXRole'], m['AXTitle'], center(m)) == (n['AXRole'], n['AXTitle'], at)  # Qt: a new element each read
     for _ in range(8):
         if err or under is None:
             return None
-        if under == n['el']:
+        if under == n['el'] or same(read(under)):
             return at
         err, under = AX.AXUIElementCopyAttributeValue(under, 'AXParent', None)
     return None
