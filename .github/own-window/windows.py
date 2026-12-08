@@ -10,7 +10,7 @@ from pathlib import Path
 
 import psutil
 from PIL import ImageGrab
-from pywinauto import Desktop, keyboard
+from pywinauto import Desktop, keyboard, mouse
 from pywinauto.controls.uiawrapper import UIAWrapper
 from pywinauto.uia_defines import IUIA
 from pywinauto.uia_element_info import UIAElementInfo
@@ -143,8 +143,15 @@ class Window:
 
 
 def click(e, what):
+    """A real left click in the middle of e: move there, press, hold a moment, release (as a hand does)."""
     try:
-        e.click_input()
+        r = e.rectangle()
+        at = ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+        mouse.move(coords=at)
+        time.sleep(0.1)
+        mouse.press(coords=at)
+        time.sleep(0.08)
+        mouse.release(coords=at)
         return True
     except Exception as error:
         log(f'cannot click {what}: {error}')
@@ -213,13 +220,9 @@ def exercise(win, phase, done):
 
 def picker(seconds=20):
     """The system's Open dialog (a #32770 window), from any process."""
-    def look():
-        for w in Desktop(backend='uia').windows():
-            try:
-                if w.element_info.class_name == '#32770':
-                    return Desktop(backend='uia').window(handle=w.handle)
-            except Exception:
-                pass
+    def look():  # win32 lists owned top-level windows too (a page's file dialog is owned by its window)
+        for w in Desktop(backend='win32').windows(class_name='#32770', visible_only=True):
+            return Desktop(backend='uia').window(handle=w.handle)
         return None
     return wait(look, seconds, 1.0)
 

@@ -301,9 +301,9 @@ def exercise(win, phase, done):
         if not click_node(win, n, name):
             continue
         time.sleep(1.0)
-        opts = options(n)
-        if opts:  # a <select>: the system's pop-up list
-            choose(win, phase, k, n, name, opts)
+        titles = system_list(n)
+        if titles is not None:  # a <select>: the system's pop-up list
+            choose(win, phase, k, n, name, titles)
             continue
         page = win.page()
         now = refind(page, k, n)
@@ -320,19 +320,28 @@ def exercise(win, phase, done):
             time.sleep(0.5)
 
 
-def options(n):
-    """A <select>'s options: WebKit lists them as the menu items under its pop-up button."""
-    return [o for o in walk(n['el'])[1:] if o['AXRole'] == 'AXMenuItem' and text_of(o, 'AXTitle')]
+def system_list(n):
+    """The system's pop-up list open over a <select> (it opens with the chosen item over the control): its item
+    titles, from the accessibility element under the control's middle; None when no system list is there."""
+    at = center(n)
+    if at is None:
+        return None
+    err, under = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), at[0], at[1], None)
+    for _ in range(3):
+        if err or under is None:
+            return None
+        role = read(under)['AXRole']
+        if role == 'AXMenu':
+            return [t for t in (text_of(read(i), 'AXTitle') for i in read(under)['AXChildren'] or []) if t]
+        err, under = AX.AXUIElementCopyAttributeValue(under, 'AXParent', None)
+    return None
 
 
-def choose(win, phase, k, n, name, opts):
+def choose(win, phase, k, n, name, titles):
     """The system list is open (clicked): the next option (or the one before the last) with the arrow keys and Return,
     as at a keyboard; the drop-down must then show it. Then the first value is put back the same way."""
-    titles = [text_of(o, 'AXTitle') for o in opts]
-    now = refind(win.page(), k, n)
     shot(f'{phase}-{k[1] or "select"}-list', f'{phase}: {name} clicked, its list of {len(titles)} options open')
-    check(f'{phase}: {name} opens its list on a click', now is not None and now['AXExpanded'] is True,
-          f"expanded={now and now['AXExpanded']}, options {titles[:12]}")
+    check(f'{phase}: {name} opens its list on a click', len(titles) > 0, f'options {titles[:12]}')
     old = text_of(n, 'AXValue')
     if len(titles) < 2 or old not in titles:
         osa('key code 53')
@@ -360,10 +369,10 @@ def choose(win, phase, k, n, name, opts):
           f"now {now and text_of(now, 'AXValue')!r}")
 
 
-def settings(win, phase, done):
+def settings(win, phase, done, job=None):
     """Settings from the logo's menu, every section, its drop-downs and menu buttons; then back."""
-    menu = button(win, 'Menu', 10, 'AXPopUpButton')
-    if not (menu and click_node(win, menu, 'Menu')):
+    menu = button(win, 'Menu', 10, 'AXPopUpButton') or (job and job_button(win, job))  # the Job menu has Settings
+    if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
         check(f'{phase}: the logo menu opens Settings', False, 'no logo Menu button')
         return
     item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Settings'), 10)
@@ -527,7 +536,7 @@ def main():
 
     done = set()
     exercise(win, 'job open', done)
-    settings(win, 'job open', done)
+    settings(win, 'job open', done, name)
 
     # Job > Open job: the Open panel, cancelled.
     click_node(win, job_button(win, name, 10), 'the Job menu')
