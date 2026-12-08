@@ -11,6 +11,10 @@ on:
         description: Release tag whose installers to test (a draft is allowed)
         required: false
         default: ''
+      runners:
+        description: 'JSON list of {os, installer, driver}; empty for the three below (Intel Mac: {"os": "macos-15-intel", "installer": "TakeoffPal-Mac-x64.dmg", "driver": "mac.py"})'
+        required: false
+        default: ''
 
 permissions:
   contents: write  # Only to read a draft release's assets.
@@ -27,10 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: macos-15, installer: TakeoffPal-Mac-arm64.dmg, driver: mac.py}
-          - {os: windows-latest, installer: TakeoffPal-Setup.exe, driver: windows.py}
-          - {os: ubuntu-latest, installer: TakeoffPal-Linux-x86_64.AppImage, driver: linux.py}
+        include: ${{ fromJSON(inputs.runners || '[{"os":"macos-15","installer":"TakeoffPal-Mac-arm64.dmg","driver":"mac.py"},{"os":"windows-latest","installer":"TakeoffPal-Setup.exe","driver":"windows.py"},{"os":"ubuntu-latest","installer":"TakeoffPal-Linux-x86_64.AppImage","driver":"linux.py"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
@@ -89,7 +90,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: proof-${{ runner.os }}
+          name: proof-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/proof/*.jpg
             ${{ runner.temp }}/proof/*.txt

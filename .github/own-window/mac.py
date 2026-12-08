@@ -428,6 +428,34 @@ def launch(watch, attempt):
     return Window(target['pid']) if target else None
 
 
+SETTINGS = Path.home() / 'Library/Application Support/Estimator/settings/browser.json'  # Settings > App > Start full screen
+
+
+def starts(watch):
+    """T-709: the app starts full screen (the default), and as a normal window once Start full screen is off."""
+    b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    display = f'{int(b.size.width)}x{int(b.size.height)}'
+    log(f'machine {subprocess.run(["uname", "-m"], capture_output=True, text=True).stdout.strip()}, display {display}')
+    for name, full in (('full-screen-start', True), ('normal-start', False)):
+        if not full:
+            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS.write_text('{"fullscreen": false}\n')
+        before = set(app_pids())
+        subprocess.run(['open', str(APP)], check=True)
+        own = lambda: [w for w in windows() if w['exe'].startswith(str(APP) + '/') and w['pid'] not in before]
+        wait(own, 150, 1)
+        time.sleep(10)  # the move to its own full-screen Space, and the first page
+        shown = own()
+        shot(name, f"{name.replace('-', ' ')}: the app's own window ({describe(shown)})")
+        sizes = [w['size'] for w in shown]
+        check(f"{name}: its own window opens {'full screen' if full else 'as a normal window'}",
+              bool(shown) and (display in sizes if full else display not in sizes), f'display {display}; {describe(shown)}')
+        check(f'{name}: no browser started', not watch.seen, '; '.join(watch.seen.values()) or 'none')
+        if shown:
+            quit_app(Window(shown[0]['pid']), name)
+    SETTINGS.unlink(missing_ok=True)
+
+
 def ready(win, seconds=90):
     """The page has drawn one of its first screens."""
     words = ('Agree and start', 'License key', 'Choose plans', 'Open saved job', 'Plan viewer')
@@ -507,6 +535,7 @@ def main():
     watch = BrowserWatch()
     watch.start()
     log(f'browsers running before launch: {len(watch.before)}')
+    starts(watch)
 
     win = launch(watch, 1)
     if win is None or not ready(win):
