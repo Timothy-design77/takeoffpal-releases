@@ -16,7 +16,7 @@ permissions:
   contents: write  # Only to read a draft release's assets.
 
 env:
-  TAG: ${{ inputs.tag || 'v5.2.0-rc-d7985bcb' }}
+  TAG: ${{ inputs.tag || 't709-proof-0f17ebe2' }}
 
 defaults:
   run:

@@ -228,8 +228,9 @@ def picker(seconds=20):
 
 
 def pick(dialog, path, what):
-    edit = dialog.child_window(auto_id='1148', control_type='Edit')
-    edit.set_edit_text(str(path))
+    """The File name box has the focus when the dialog opens: type the path there, then Enter (Open)."""
+    dialog.set_focus()
+    keyboard.send_keys(escape_keys(str(path)), with_spaces=True, pause=0.01)
     shot(f'{what}-picker-path', f'{what}: the Windows Open dialog with the file path typed')
     keyboard.send_keys('{ENTER}')
     return wait(lambda: picker(1) is None, 20, 1)
