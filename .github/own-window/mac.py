@@ -374,7 +374,8 @@ def settings(win, phase, done, job=None):
     """Settings from the logo's menu, every section, its drop-downs and menu buttons; then back."""
     press(ESCAPE)  # no menu left open over the logo
     time.sleep(0.5)
-    menu = button(win, 'Menu', 10, 'AXPopUpButton') or (job and job_button(win, job))  # the Job menu has Settings
+    menu = (button(win, 'Menu', 10, 'AXPopUpButton') or button(win, 'Menu', 2, 'AXMenuButton')  # Qt: AXMenuButton
+            or (job and job_button(win, job)))  # the Job menu has Settings
     if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
         check(f'{phase}: the logo menu opens Settings', False, 'no logo Menu button')
         return
@@ -522,7 +523,7 @@ def agree_and_unlock(win):
 
 def job_button(win, name, seconds=5):
     """The Job menu's button, which shows the open job's name."""
-    return win.find(lambda n: n['AXRole'] == 'AXPopUpButton' and name in (text_of(n, 'AXTitle'), text_of(n, 'AXValue')),
+    return win.find(lambda n: n['AXRole'] in ('AXPopUpButton', 'AXMenuButton') and name in (text_of(n, 'AXTitle'), text_of(n, 'AXValue')),
                     seconds)
 
 
