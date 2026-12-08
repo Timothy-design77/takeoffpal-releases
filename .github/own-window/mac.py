@@ -18,8 +18,8 @@ BROWSER = re.compile(r'/(Google Chrome|Safari|Microsoft Edge|Firefox|Chromium|Br
 ATTRS = ['AXRole', 'AXSubrole', 'AXTitle', 'AXDescription', 'AXValue', 'AXEnabled', 'AXExpanded', 'AXPosition', 'AXSize',
          'AXChildren']
 MENUISH = {'AXMenu', 'AXMenuItem', 'AXList', 'AXSheet'}
-CMD, SHIFT = Quartz.kCGEventFlagMaskCommand, Quartz.kCGEventFlagMaskShift
-RETURN, ESCAPE, KEY_G, KEY_Q = 36, 53, 5, 12
+CMD = Quartz.kCGEventFlagMaskCommand
+RETURN, ESCAPE = 36, 53
 
 
 # --- processes and windows -------------------------------------------------------------------------------------------
@@ -170,14 +170,6 @@ class Window:
         """Everything of this process outside its page: menus, sheets, the Open panel."""
         return walk(self.app, skip_web=True)
 
-    def menu(self):
-        """An open pop-up menu (a <select>'s list is a native menu)."""
-        for child in read(self.app)['AXChildren'] or []:
-            n = read(child)
-            if n['AXRole'] == 'AXMenu':
-                return [m for m in (read(k) for k in n['AXChildren'] or []) if m['AXRole'] == 'AXMenuItem']
-        return None
-
     def open_panel(self):
         titles = {n['AXTitle'] for n in self.native() if n['AXRole'] == 'AXButton'}
         return 'Cancel' in titles and bool(titles & {'Open', 'Choose', 'Upload'})
@@ -204,6 +196,11 @@ def press(code, flags=0):
         Quartz.CGEventSetFlags(event, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
         time.sleep(0.05)
+
+
+def osa(keys):
+    """Keys through System Events (the Open panel and the system lists take them from there)."""
+    subprocess.run(['osascript', '-e', f'tell application "System Events" to {keys}'], check=False, capture_output=True)
 
 
 def type_text(text):
@@ -304,9 +301,9 @@ def exercise(win, phase, done):
         if not click_node(win, n, name):
             continue
         time.sleep(1.0)
-        items = win.menu()
-        if items is not None:  # a <select>: the system's pop-up list
-            choose(win, phase, k, n, name, items)
+        opts = options(n)
+        if opts:  # a <select>: the system's pop-up list
+            choose(win, phase, k, n, name, opts)
             continue
         page = win.page()
         now = refind(page, k, n)
@@ -323,32 +320,44 @@ def exercise(win, phase, done):
             time.sleep(0.5)
 
 
-def choose(win, phase, k, n, name, items):
-    titles = [i['AXTitle'] for i in items if i['AXTitle'] and i['AXEnabled']]
+def options(n):
+    """A <select>'s options: WebKit lists them as the menu items under its pop-up button."""
+    return [o for o in walk(n['el'])[1:] if o['AXRole'] == 'AXMenuItem' and text_of(o, 'AXTitle')]
+
+
+def choose(win, phase, k, n, name, opts):
+    """The system list is open (clicked): the next option (or the one before the last) with the arrow keys and Return,
+    as at a keyboard; the drop-down must then show it. Then the first value is put back the same way."""
+    titles = [text_of(o, 'AXTitle') for o in opts]
+    now = refind(win.page(), k, n)
     shot(f'{phase}-{k[1] or "select"}-list', f'{phase}: {name} clicked, its list of {len(titles)} options open')
-    check(f'{phase}: {name} opens its list on a click', len(titles) > 0, f'options {titles[:12]}')
-    old = n['AXValue'] if isinstance(n['AXValue'], str) else ''
-    other = next((i for i in items if i['AXTitle'] and i['AXEnabled'] and i['AXTitle'] != old), None)
-    if other is None:
-        press(ESCAPE)
-        log(f'{phase}: {name} has one option; closed')
+    check(f'{phase}: {name} opens its list on a click', now is not None and now['AXExpanded'] is True,
+          f"expanded={now and now['AXExpanded']}, options {titles[:12]}")
+    old = text_of(n, 'AXValue')
+    if len(titles) < 2 or old not in titles:
+        osa('key code 53')
+        log(f'{phase}: {name}: {len(titles)} option(s), shown {old!r}; closed')
         return
-    click(*center(other))
+    at = titles.index(old)
+    step, arrow = (1, 125) if at + 1 < len(titles) else (-1, 126)
+    osa(f'key code {arrow}')
+    time.sleep(0.4)
+    osa('key code 36')
     time.sleep(1.0)
     now = refind(win.page(), k, n)
-    value = now and now['AXValue']
-    shot(f'{phase}-{k[1] or "select"}-chosen', f"{phase}: {name} after choosing '{other['AXTitle']}'")
-    if not check(f"{phase}: {name} shows the chosen option '{other['AXTitle']}'", value == other['AXTitle'],
-                 f'was {old!r}, now {value!r}'):
+    value = now and text_of(now, 'AXValue')
+    shot(f'{phase}-{k[1] or "select"}-chosen', f"{phase}: {name} after choosing '{titles[at + step]}'")
+    if not check(f"{phase}: {name} shows the chosen option '{titles[at + step]}'", value == titles[at + step],
+                 f'was {old!r}, now {value!r}') or not click_node(win, now, name):
         return
-    if old and click_node(win, now, name):  # put the first value back
-        time.sleep(1.0)
-        first = next((i for i in win.menu() or [] if i['AXTitle'] == old), None)
-        if first is not None:
-            click(*center(first))
-            time.sleep(1.0)
-        now = refind(win.page(), k, n)
-        check(f'{phase}: {name} back to {old!r}', now is not None and now['AXValue'] == old, f"now {now and now['AXValue']!r}")
+    time.sleep(1.0)  # put the first value back
+    osa(f'key code {251 - arrow}')
+    time.sleep(0.4)
+    osa('key code 36')
+    time.sleep(1.0)
+    now = refind(win.page(), k, n)
+    check(f'{phase}: {name} back to {old!r}', now is not None and text_of(now, 'AXValue') == old,
+          f"now {now and text_of(now, 'AXValue')!r}")
 
 
 def settings(win, phase, done):
@@ -416,7 +425,7 @@ def ready(win, seconds=90):
 
 def quit_app(win, attempt):
     win.front()
-    press(KEY_Q, CMD)
+    osa('keystroke "q" using {command down}')
     gone = wait(lambda: not app_pids(), 60, 1)
     check(f'quit {attempt}: Cmd+Q ends every Takeoff Pal process', gone, 'still running: ' + ', '.join(map(str, app_pids())))
     for pid in app_pids():
@@ -426,15 +435,16 @@ def quit_app(win, attempt):
 def go_to(win, path, what):
     """In the Open panel: Cmd+Shift+G, the file's path, Return, then Open (Return)."""
     win.front()
-    press(KEY_G, CMD | SHIFT)
+    time.sleep(1.0)
+    osa('keystroke "g" using {command down, shift down}')
     time.sleep(1.5)
-    type_text(str(path))
+    osa(f'keystroke "{path}"')
     time.sleep(1.0)
     shot(f'{what}-go-to', f'{what}: the Open panel, Go to folder with the file path typed')
-    press(RETURN)
+    osa('key code 36')
     time.sleep(2.0)
     shot(f'{what}-picked', f'{what}: the Open panel with the file chosen')
-    press(RETURN)
+    osa('key code 36')
     return wait(lambda: not win.open_panel(), 20, 1)
 
 
@@ -528,7 +538,7 @@ def main():
         panel = wait(win.open_panel, 20, 1)
         shot('job-open-job-panel', 'Job > Open job: the macOS Open panel')
         check('Job > Open job opens the macOS Open panel', panel)
-        press(ESCAPE)
+        osa('key code 53')
         check('Cancel closes the panel and the job stays open', wait(lambda: not win.open_panel(), 10, 1)
               and job_button(win, name) is not None)
 

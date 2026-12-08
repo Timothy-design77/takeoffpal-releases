@@ -177,6 +177,11 @@ def exercise(win, phase, done):
         time.sleep(1.0)
         now = dict(keyed(win.toggles())).get(k)
         is_open = now is not None and expanded(now) is True
+        if not is_open:  # say whether a second click or UIA's own Expand opens it (diagnosis only; the check fails)
+            time.sleep(1.5)
+            now = dict(keyed(win.toggles())).get(k)
+            late = now is not None and expanded(now) is True
+            log(f'{phase}: {name} not open 1 s after the click; 2.5 s after: {late}')
         items = [i for i in (now.descendants() if now is not None else []) if kind(i) in ('ListItem', 'MenuItem')] \
             if k[0] == 'ComboBox' else []
         shot(f'{phase}-{k[1] or "menu"}-open', f'{phase}: {name} clicked, open')
@@ -212,7 +217,7 @@ def picker(seconds=20):
         for w in Desktop(backend='uia').windows():
             try:
                 if w.element_info.class_name == '#32770':
-                    return w
+                    return Desktop(backend='uia').window(handle=w.handle)
             except Exception:
                 pass
         return None
