@@ -132,8 +132,9 @@ def dump(nodes, name):
         lines.append('  ' * min(n['depth'], 40) + f"{n['AXRole']}/{n['AXSubrole'] or ''} title={n['AXTitle']!r} "
                      f"desc={n['AXDescription']!r} value={str(value)[:80]!r} enabled={n['AXEnabled']} "
                      f"expanded={n['AXExpanded']} at={center(n)}")
-    (OUT / f'ax-{name}.txt').write_text(redact('\n'.join(lines)) + '\n', encoding='utf-8')
-    log(f'AX dump ax-{name}.txt ({len(nodes)} elements)')
+    file = 'ax-' + re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')[:80] + '.txt'  # artifact names take no colons
+    (OUT / file).write_text(redact('\n'.join(lines)) + '\n', encoding='utf-8')
+    log(f'AX dump {file} ({len(nodes)} elements)')
 
 
 class Window:
@@ -371,6 +372,8 @@ def choose(win, phase, k, n, name, titles):
 
 def settings(win, phase, done, job=None):
     """Settings from the logo's menu, every section, its drop-downs and menu buttons; then back."""
+    press(ESCAPE)  # no menu left open over the logo
+    time.sleep(0.5)
     menu = button(win, 'Menu', 10, 'AXPopUpButton') or (job and job_button(win, job))  # the Job menu has Settings
     if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
         check(f'{phase}: the logo menu opens Settings', False, 'no logo Menu button')
@@ -555,6 +558,8 @@ def main():
     renamed = f'{name} renamed'
     click_node(win, job_button(win, name, 10), 'the Job menu')
     item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Rename'), 10)
+    if not check('the Job menu shows Rename, enabled', item is not None and item['AXEnabled']):
+        dump(win.page(), 'job-menu-rename')
     if item is not None and click_node(win, item, 'Rename'):
         time.sleep(1.0)
         press(0, CMD)  # select all, then the new name
