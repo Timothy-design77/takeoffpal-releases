@@ -291,7 +291,16 @@ def quit_app(win, attempt):
     keyboard.send_keys('%{F4}')
     gone = wait(lambda: not app_pids(), 60, 1)
     check(f'quit {attempt}: closing the window ends every Takeoff Pal process', gone,
-          'still running: ' + ', '.join(map(str, app_pids())))
+          'still running: ' + '; '.join(leftover(pid) for pid in app_pids()))
+
+
+def leftover(pid):
+    """T-709 open issue: name the process that outlives the window (its exe, parent and arguments)."""
+    try:
+        p = psutil.Process(pid)
+        return f'{pid} {p.exe()} parent {p.ppid()} ({psutil.Process(p.ppid()).name() if psutil.pid_exists(p.ppid()) else "gone"}) args {p.cmdline()[1:6]}'
+    except Exception as exc:
+        return f'{pid} ({exc.__class__.__name__})'
     for pid in app_pids():
         subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True)
 
