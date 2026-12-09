@@ -374,10 +374,17 @@ def choose(win, phase, k, n, name, titles):
           f"now {now and text_of(now, 'AXValue')!r}")
 
 
+COMMA = 43
+
+
 def settings(win, phase, done, job=None):
-    """Settings from the logo's menu, every section, its drop-downs and menu buttons; then back."""
+    """Settings (Cmd+, or the logo's menu), every section, its drop-downs and menu buttons; then back."""
     press(ESCAPE)  # no menu left open over the logo
     time.sleep(0.5)
+    press(COMMA, CMD)  # T-709: the logo's Menu answered no hit test in the Qt window with no job open
+    if win.find(lambda n: label(n) == 'Settings sections', 5) is not None:
+        log(f'{phase}: Cmd+, opened Settings')
+        return settings_sections(win, phase, done)
     menu = (button(win, 'Menu', 10, 'AXPopUpButton') or button(win, 'Menu', 2, 'AXMenuButton')  # Qt: AXMenuButton
             or (job and job_button(win, job)))  # the Job menu has Settings
     if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
@@ -389,8 +396,12 @@ def settings(win, phase, done, job=None):
         dump(win.page(), f'{phase}-logo-menu')
         press(ESCAPE)
         return
+    settings_sections(win, phase, done)
+
+
+def settings_sections(win, phase, done):
     nav = win.find(lambda n: label(n) == 'Settings sections', 15)
-    check(f'{phase}: the logo menu opens Settings', nav is not None)
+    check(f'{phase}: Settings opens', nav is not None)
     sections = []
     if nav is not None:
         start = win.page()
@@ -416,6 +427,114 @@ def settings(win, phase, done, job=None):
     if back is not None:
         click_node(win, back, 'Back')
         time.sleep(1.0)
+
+
+# --- T-709, the Dec 7 call (partner-001): Check models, a dropped job file ---------------------------------------------
+def check_models(win, phase):
+    """Settings > Account & AI with no job open: Check models is enabled and a click answers (Checking..., or a line
+    saying why: the runner has no ChatGPT sign-in); the model drop-downs, off until a model list is checked, say so."""
+    win.front()
+    press(ESCAPE)
+    time.sleep(0.5)
+    press(COMMA, CMD)
+    if not check(f'{phase}: Cmd+, opens Settings', win.find(lambda n: label(n) == 'Settings sections', 15) is not None):
+        dump(win.page(), f'{phase}-no-settings')
+        return
+    section = button(win, 'Account & AI', 10)
+    if section is not None:
+        click_node(win, section, 'Account & AI')
+        time.sleep(1.0)
+    models = button(win, 'Check models', 15)
+    shot(f'{phase}-check-models', f'{phase}: Settings > Account & AI, Check models and the model drop-downs')
+    if not check(f'{phase}: Check models shows', models is not None):
+        dump(win.page(), f'{phase}-check-models')
+        return
+    check(f'{phase}: Check models is enabled with no job open', models['AXEnabled'] is True, f"enabled={models['AXEnabled']}")
+    check(f'{phase}: the model drop-downs say why they are off', "Check models to choose each task's model" in win.text())
+    lists = [n for n in win.page() if re.search(r'^(Takeoff|Chat|Reviewer) (model|effort)$', label(n))]
+    log(f'{phase}: model drop-downs ' + ', '.join(f"{label(n)} {n['AXRole']} enabled={n['AXEnabled']}" for n in lists))
+    before = win.text()
+    click_node(win, models, 'Check models')
+    answered = wait(lambda: win.text() != before, 20, 0.5)
+    shot(f'{phase}-check-models-clicked', f'{phase}: right after clicking Check models')
+    if not check(f'{phase}: a click on Check models answers (Checking..., or why not)', bool(answered)):
+        dump(win.page(), f'{phase}-check-models-clicked')
+    back = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).startswith('Back to'), 10)
+    if back is not None:
+        click_node(win, back, 'Back')
+        time.sleep(1.0)
+
+
+def finder_item(path):
+    """Where the file shows in a Finder window (open -R selects it), the window moved to the screen's lower left so
+    the app's window (a normal one, top left) stays uncovered at its upper right."""
+    subprocess.run(['open', '-R', str(path)], check=False)
+    time.sleep(2.0)
+    subprocess.run(['osascript', '-e', 'tell application "Finder" to set bounds of front window to {0, 420, 560, 760}'],
+                   check=False, capture_output=True)
+    time.sleep(1.5)
+    finder = next((pid for pid, comm in processes().items() if comm.endswith('/Finder')), None)
+    if finder is None:
+        return None
+    names = (path.name, path.stem)
+    for n in walk(AX.AXUIElementCreateApplication(finder), limit=8000):
+        at = center(n)
+        if at and at[1] > 420 and any(text_of(n, a) in names for a in ('AXValue', 'AXTitle', 'AXDescription')):
+            return at
+    dump(walk(AX.AXUIElementCreateApplication(finder), limit=8000), 'finder-' + path.stem)
+    return None
+
+
+def drag(start, end, steps=30):
+    """A real mouse drag (Quartz events), as an estimator drags a file from Finder onto the window."""
+    def post(kind, at):
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, kind, at, Quartz.kCGMouseButtonLeft))
+    post(Quartz.kCGEventMouseMoved, start)
+    time.sleep(0.3)
+    post(Quartz.kCGEventLeftMouseDown, start)
+    time.sleep(0.4)
+    for step in range(1, steps + 1):
+        post(Quartz.kCGEventLeftMouseDragged, (start[0] + (end[0] - start[0]) * step / steps,
+                                               start[1] + (end[1] - start[1]) * step / steps))
+        time.sleep(0.05)
+    time.sleep(1.0)  # over the window: the page sees the drag (its tint) before the drop
+    shot('drop-dragging', 'a file dragged from Finder over the app window (the tint shows)')
+    post(Quartz.kCGEventLeftMouseUp, end)
+
+
+def dropped_job(watch, saved, name, placed):
+    """T-709 (partner-001): a saved .sqlite job dropped from Finder on the window's New job screen opens, its count held;
+    a file that is neither a plan nor a job says why. A normal window, so Finder and the window show side by side."""
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS.write_text('{"fullscreen": false}\n')
+    win = launch(watch, 3)
+    if win is None or not ready(win):
+        check('drop: the app page shows in a window', False, describe(windows()))
+        SETTINGS.unlink(missing_ok=True)
+        return
+    check('drop: the New job screen shows', button(win, 'Choose plans', 60) is not None)
+    box = win.main()
+    target = (box['AXPosition'].x + box['AXSize'].width * 0.8, box['AXPosition'].y + box['AXSize'].height * 0.3)
+    note = saved.parent / 'notes.txt'
+    note.write_text('neither a plan nor a job\n')
+    at = finder_item(note)
+    if check('drop: Finder shows notes.txt', at is not None):
+        drag(at, target)
+        said = wait(lambda: 'Takeoff Pal opens plans' in win.text(), 15, 0.5)
+        shot('drop-refused', 'notes.txt dropped on the window: it says what it opens')
+        check('drop: a file that is neither a plan nor a job says why (not silence)', bool(said))
+    at = finder_item(saved)
+    if check(f'drop: Finder shows {saved.name}', at is not None):
+        drag(at, target)
+        opened = job_button(win, name, 90)
+        time.sleep(5)
+        shot('drop-job-opened', f'{saved.name} dropped from Finder on the window: the job open, its count on the sheet')
+        after = badges(win)
+        if not check(f'drop: the dropped {saved.name} opens as the job, its count held',
+                     opened is not None and after == placed, f'placed {placed}, after the drop {after}'):
+            dump(win.page(), 'drop-job')
+    quit_app(win, 3)
+    SETTINGS.unlink(missing_ok=True)
 
 
 # --- the app's life -------------------------------------------------------------------------------------------------
@@ -558,6 +677,7 @@ def main():
     if not agree_and_unlock(win):
         finish('macOS')
 
+    check_models(win, 'no job')
     done = set()
     exercise(win, 'no job', done)
     settings(win, 'no job', done)
@@ -648,8 +768,10 @@ def main():
               f'placed {placed}, reopened {after}')
         if reopened is None:
             dump(win.page(), 'reopened')
-    check('no browser started at any point', not watch.seen, '; '.join(watch.seen.values()) or 'none')
     quit_app(win, 2)
+    if saved is not None:
+        dropped_job(watch, saved, name, placed)
+    check('no browser started at any point', not watch.seen, '; '.join(watch.seen.values()) or 'none')
     finish('macOS')
 
 
