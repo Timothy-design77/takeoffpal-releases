@@ -68,15 +68,24 @@ jobs:
           echo '[]' > "$T/builds.json"
           for which in before after; do
             tag=$BEFORE_TAG; engine=browser; [ $which = after ] && tag=$AFTER_TAG && engine=$AFTER_ENGINE
-            dmg="TakeoffPal-Mac-$arch.dmg"
             out="$T/res/$which-mac-$arch"; mkdir -p "$out"
-            if [ -z "$tag" ] || ! gh release view "$tag" -R "$R" --json assets -q '.assets[].name' | grep -qx "$dmg"; then
-              echo "none: release ${tag:-(none)} has no $dmg (no $which build for $arch)" | tee "$out/NONE.txt"; continue
+            names=$( [ -n "$tag" ] && gh release view "$tag" -R "$R" --json assets -q '.assets[].name' || true)
+            # The DMG, or else the release's zip of the app (some drafts ship the app zipped).
+            dmg="TakeoffPal-Mac-$arch.dmg"; echo "$names" | grep -qx "$dmg" || dmg="TakeoffPal-Mac-$arch.zip"
+            if ! echo "$names" | grep -qx "$dmg"; then
+              echo "none: release ${tag:-(none)} has no TakeoffPal-Mac-$arch.dmg/.zip (no $which build for $arch)" | tee "$out/NONE.txt"; continue
             fi
-            echo "$tag" > "$out/TAG.txt"
+            echo "$tag $dmg" > "$out/TAG.txt"
             gh release download "$tag" -R "$R" -p "$dmg" -D "$T/dl-$which"
-            hdiutil attach -nobrowse -readonly -mountpoint "$T/m-$which" "$T/dl-$which/$dmg" > /dev/null
-            mkdir -p "$T/inst/$which"; ditto "$T/m-$which/Takeoff Pal.app" "$T/inst/$which/Takeoff Pal.app"; hdiutil detach "$T/m-$which" > /dev/null
+            mkdir -p "$T/inst/$which"
+            if [ "${dmg##*.}" = dmg ]; then
+              hdiutil attach -nobrowse -readonly -mountpoint "$T/m-$which" "$T/dl-$which/$dmg" > /dev/null
+              ditto "$T/m-$which/Takeoff Pal.app" "$T/inst/$which/Takeoff Pal.app"; hdiutil detach "$T/m-$which" > /dev/null
+            else
+              ditto -x -k "$T/dl-$which/$dmg" "$T/z-$which"
+              app=$(find "$T/z-$which" -maxdepth 2 -name '*.app' -type d | head -1)
+              ditto "$app" "$T/inst/$which/Takeoff Pal.app"
+            fi
             xattr -dr com.apple.quarantine "$T/inst/$which/Takeoff Pal.app" || true
             node .github/bench/bench.mjs sizes --download "$T/dl-$which/$dmg" --installed "$T/inst/$which/Takeoff Pal.app" --out "$out"
             b="$T/inst/$which/Takeoff Pal.app/Contents/Resources/bundle"
