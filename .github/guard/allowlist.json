@@ -1,0 +1,14 @@
+{
+  "note": "Internal identifiers no person sees, taken out of a string before the banned-content rules run (GUARD-SPEC K1 allowlist). Each entry needs a reason. A customer-visible word never goes here: change the text instead. Reviewed with any change to tools/guard (CODEOWNERS).",
+  "allow": [
+    {"path": "*", "text": "\\bapp\\.takeoffpal\\.beta\\b", "why": "macOS bundle identifier of shipped builds; changing it orphans installs"},
+    {"path": "*", "text": "\\b(?:build|check)_unix_beta\\b", "why": "build script and CI helper file names"},
+    {"path": "*", "text": "\\bMIN_SEQUENCE_BETA\\b", "why": "constant name"},
+    {"path": "*", "text": "\\bbeta-first-run\\b", "why": "internal consent-record kind"},
+    {"path": "*", "text": "-beta(?:\\d+|\\\\d|\\(\\\\d|\\[0-9\\])", "why": "release-tag parsers and old tags (v5.2.0-beta8); the installer shows the version without it"},
+    {"path": "*", "text": "\\(\\?:\\(\\?:beta\\|", "why": "release-tag parser regex"},
+    {"path": "*", "text": "\\b(?:BETA-AGREEMENT|EULA-BETA)\\b", "why": "bundled document ids; the app shows each document's own title (L7 T-609 retires them)"},
+    {"path": "site/*", "text": "/api/admin/invite-beta\\b|\\binvite-beta(?:\\.py)?\\b", "why": "admin-only endpoint and file name"},
+    {"path": "*", "text": "\\bbeta_keys?\\b|\\bBETA_KEYS\\b", "why": "storage and variable names"}
+  ]
+}
