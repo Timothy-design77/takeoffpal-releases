@@ -289,7 +289,7 @@ def session_choice():
     """The app's own close choice (a task dialog; Windows only, since Oct 2026): its 'Shut down Takeoff Pal' button."""
     for w in Desktop(backend='win32').windows(class_name='#32770', visible_only=True):
         for e in Desktop(backend='uia').window(handle=w.handle).descendants():
-            if name_of(e) == 'Shut down Takeoff Pal':
+            if name_of(e) == 'Shut down Takeoff Pal' and kind(e) == 'Button':
                 return e
     return None
 
@@ -304,10 +304,14 @@ def quit_app(win, attempt):
     if check(f'quit {attempt}: closing the window asks what to do with the session', button is not None,
              describe(top_windows())):
         # The dialog can open behind other windows (its taskbar button flashes), so press it by UI Automation.
+        log(f'pressing {kind(button)} {name_of(button)!r} of window {button.top_level_parent().window_text()!r}')
         try:
             button.invoke()
         except Exception as error:
             log(f'cannot press Shut down Takeoff Pal: {error}')
+        time.sleep(10)
+        shot(f'quit-{attempt}-after-shut-down', f'quit {attempt}: 10 s after Shut down Takeoff Pal')
+        log(f'10 s after Shut down: dialog still there: {session_choice() is not None}; windows: {describe(top_windows())}')
     gone = wait(lambda: not app_pids(), 60, 1)
     check(f'quit {attempt}: closing the window ends every Takeoff Pal process', gone,
           'still running: ' + '; '.join(leftover(pid) for pid in app_pids()))
