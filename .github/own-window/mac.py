@@ -126,11 +126,7 @@ def walk(root, skip_web=False, limit=40000):
         out.append(n)
         if skip_web and n['AXRole'] == 'AXWebArea':
             continue
-        children = n['AXChildren'] or []
-        for name in ('AXRows', 'AXVisibleChildren') if not children and n['AXRole'] == 'AXList' else ():
-            err, value = AX.AXUIElementCopyAttributeValue(el, name, None)  # Qt may give a list's rows only here
-            children = children or (list(value) if not err and value else [])
-        stack.extend((child, depth + 1) for child in reversed(children))
+        stack.extend((child, depth + 1) for child in reversed(n['AXChildren'] or []))
     return out
 
 
@@ -245,6 +241,19 @@ def hit(win, n):
             return at
         err, under = AX.AXUIElementCopyAttributeValue(under, 'AXParent', None)
     return None
+
+
+def under_list(win, n):
+    """What a list shows when Qt gives it no children: the element (and its parents) under each point down its middle."""
+    p, size, found = n['AXPosition'], n['AXSize'], []
+    for y in range(int(p.y) + 3, int(p.y + size.height), 6):
+        err, el = AX.AXUIElementCopyElementAtPosition(win.app, p.x + size.width / 2, y, None)
+        for _ in range(3):
+            if err or el is None:
+                break
+            found.append(read(el))
+            err, el = AX.AXUIElementCopyAttributeValue(el, 'AXParent', None)
+    return found
 
 
 def click_node(win, n, what=''):
@@ -697,7 +706,10 @@ def main():
     if not agree_and_unlock(win, s):
         finish('macOS')
     library(s)
-    chosen = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).endswith('Library chosen'), 15)
+    started = win.find(lambda n: n['AXRole'] == 'AXList' and label(n) == 'Get started', 15)
+    rows = under_list(win, started) if started else []
+    log('Get started shows: ' + '; '.join(dict.fromkeys(f"{n['AXRole']} {label(n)!r} enabled={n['AXEnabled']}" for n in rows)))
+    chosen = next((n for n in win.page() + rows if n['AXRole'] == 'AXButton' and label(n).endswith('Library chosen')), None)
     if not check('First run shows Library chosen with no picker', chosen is not None and chosen['AXEnabled'] is False,
                  f"enabled={chosen and chosen['AXEnabled']}"):
         dump(win.page(), 'library-chosen')
@@ -735,14 +747,15 @@ def main():
         click_node(win, job_button(win, name, 10), 'the Job menu')
         time.sleep(1.0)
         shot('job-menu-clicked', f'right after clicking the Job menu (is the menu open?), try {attempt}')
-        item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
+        item = wait(lambda: next((n for n in walk(win.app) if n['AXRole'] in ('AXMenuItem', 'AXButton')
+                                  and label(n).startswith('Open job')), None), 10, 1.0)  # its own window, if Qt gives it one
         if item is not None or attempt == 2:
             break
         press(ESCAPE)
         time.sleep(1.0)
     check('the Job menu shows Open job', item is not None)
     if item is None:
-        dump(win.page(), 'job-menu')
+        dump(walk(win.app), 'job-menu')
     if item is not None:
         click_node(win, item, 'Open job')
         panel = wait(win.open_panel, 20, 1)
