@@ -303,7 +303,11 @@ def quit_app(win, attempt):
     shot(f'quit-{attempt}-choice', f'quit {attempt}: after Alt+F4, the session close choice')
     if check(f'quit {attempt}: closing the window asks what to do with the session', button is not None,
              describe(top_windows())):
-        click(button, 'Shut down Takeoff Pal')
+        # The dialog can open behind other windows (its taskbar button flashes), so press it by UI Automation.
+        try:
+            button.invoke()
+        except Exception as error:
+            log(f'cannot press Shut down Takeoff Pal: {error}')
     gone = wait(lambda: not app_pids(), 60, 1)
     check(f'quit {attempt}: closing the window ends every Takeoff Pal process', gone,
           'still running: ' + '; '.join(leftover(pid) for pid in app_pids()))
