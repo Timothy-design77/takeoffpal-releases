@@ -228,3 +228,11 @@ jobs:
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+      - name: The published release holds exactly the installers the checks verified (published releases are immutable)
+        run: |
+          set -eu
+          # GitHub cannot publish only-if-unchanged: a writer finishing between the check above and the publish is caught here.
+          for f in TakeoffPal-Setup.exe TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Mac-arm64.dmg; do
+            digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$f\") | .digest")"
+            [ "$digest" = "sha256:$(cut -d' ' -f1 "$RUNNER_TEMP/verified/$f.sha256")" ] || { echo "::error::PUBLISHED $TAG holds a $f Ship did not check: take it down as Latest now"; exit 1; }
+          done
