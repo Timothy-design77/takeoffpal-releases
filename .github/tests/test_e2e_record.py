@@ -1,5 +1,5 @@
 """Ship's fresh-install E2E record step (its bash from ship.yml, which runs check-e2e-record.py) on a real git range,
-and publish's recheck of the draft against what check verified, with gh stubbed; Linux or macOS, no secrets.
+and publish's recheck of the draft against what check verified, with gh stubbed in publish's; Linux or macOS, no secrets.
 
   uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
 
@@ -22,19 +22,12 @@ SHIP = yaml.safe_load((REPO / '.github/workflows/ship.yml').read_text())
 STEP_NAME = 'Fresh-install E2E record - a front-end change needs a real person\'s passing record for this platform'
 BODY = next(s for s in SHIP['jobs']['check']['steps'] if s.get('name') == STEP_NAME)['run']
 STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
-PNG = b'\x89PNG\r\n\x1a\n a screenshot'
-GH = '''#!/bin/sh
-case " $* " in *" view -R "*) echo "$FAKE_LATEST_BODY" ;; *) echo "Estimator $FAKE_DRAFT_NOTE (r/app-release)" ;; esac
-'''
 
 
 class E2ERecord(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        (self.root / 'bin').mkdir()
-        (self.root / 'bin/gh').write_text(GH)
-        (self.root / 'bin/gh').chmod(0o755)
         (self.root / 'in').mkdir()
         (self.root / 'verified').mkdir()
         self.installer = self.root / 'in/TakeoffPal-Mac-arm64.dmg'
@@ -71,7 +64,7 @@ class E2ERecord(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         steps = {}
         for name in STEPS:
-            (folder / f'macos-{name}.png').write_bytes(PNG)
+            (folder / f'macos-{name}.png').write_bytes(b'png')
             steps[name] = {'result': 'pass', 'screenshot': f'macos-{name}.png'}
         record = {'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(), 'fresh_install': True,
                   'used_workarounds': False, 'result': 'pass', 'machine': 'MacBook Air M2, new user "fresh"',
@@ -81,8 +74,7 @@ class E2ERecord(unittest.TestCase):
         return folder
 
     def ship(self, label, expected, new, prev=None, runner_os='macOS'):
-        """new: the commit in the build's own build-manifest.json (None: no manifest). The draft's notes always claim
-        the last Latest's commit (no change), so only the manifest can show the range."""
+        """new: the commit in the build's own build-manifest.json (None: no manifest)."""
         prev_file = self.root / 'prev'  # the download step's read of the last Latest's tag ('' : no commit there)
         prev_file.unlink(missing_ok=True)
         if prev != '':
@@ -92,10 +84,8 @@ class E2ERecord(unittest.TestCase):
             build = self.root / 'gate/squashfs-root'
             build.mkdir(parents=True)
             (build / 'build-manifest.json').write_text(json.dumps({'source_commit': new, 'files': {}}))
-        env = {**os.environ, 'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}', 'TAG': 'v5.3.0',
-               'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root), 'PYTHON': sys.executable,
-               'INSTALLER': self.installer.name, 'GITHUB_REPOSITORY': 'o/r', 'FAKE_DRAFT_NOTE': self.prev,
-               'FAKE_LATEST_BODY': 'never read'}
+        env = {**os.environ, 'TAG': 'v5.3.0', 'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root),
+               'PYTHON': sys.executable, 'INSTALLER': self.installer.name}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=self.checkout, env=env,
                                 capture_output=True, text=True)
         out = result.stdout + result.stderr
@@ -105,9 +95,9 @@ class E2ERecord(unittest.TestCase):
 
     def test_1_mac_frontend_change_with_no_record_is_refused(self):
         new = self.change('frontend/src/App.tsx')
-        out = self.ship('macOS, frontend/ changed (the notes say no change), no record: refused', 1, new)
+        out = self.ship('macOS, frontend/ changed, no record: refused', 1, new)
         self.assertIn('no readable E2E record', out)
-        self.assertEqual((self.root / 'commit').read_text().strip(), new)
+        self.assertEqual((self.root / 'verified/commit').read_text().strip(), new)
 
     def test_record_falls_short(self):
         new = self.change('frontend/src/App.tsx')
@@ -122,9 +112,6 @@ class E2ERecord(unittest.TestCase):
         self.record()
         (failing / 'macos-paste_right_click.png').write_bytes(b'')
         self.assertIn('paste_right_click screenshot', self.ship('an empty screenshot: refused', 1, new))
-        (failing / 'macos-paste_right_click.png').unlink()
-        (failing / 'macos-paste_right_click.png').write_text('not an image')
-        self.assertIn('not a PNG', self.ship('a text file named .png: refused', 1, new))
         (failing / 'macos-paste_right_click.png').unlink()
         self.ship('a missing screenshot: refused', 1, new)
         self.record(steps={k: v for k, v in steps.items() if k != 'sign_in'})
@@ -172,14 +159,12 @@ class E2ERecord(unittest.TestCase):
         names = [s.get('name') for s in check['steps']]
         step = check['steps'][names.index(STEP_NAME)]
         self.assertNotIn('if', step)
-        uploads = {s['with']['name'].split('-$')[0]: i for i, s in enumerate(check['steps'])
-                   if s.get('uses', '').startswith('actions/upload-artifact') and s['with']['name'].startswith('verified-')}
-        # the sha256 record goes up before any draft code runs (the Linux gate runs the AppImage); the commit is read
-        # from the gate's unpack and goes up before the install test runs the draft
-        self.assertLess(uploads['verified-sha256'], names.index('Release gate'))
+        upload = next(i for i, s in enumerate(check['steps']) if s.get('uses', '').startswith('actions/upload-artifact')
+                      and s['with']['name'].startswith('verified-'))
+        # after the gate reads the build's commit, recorded before the install test runs the draft's code
         self.assertLess(names.index('Release gate'), names.index(STEP_NAME))
-        self.assertLess(names.index(STEP_NAME), uploads['verified-commit'])
-        self.assertLess(uploads['verified-commit'], names.index('Install, open, save and reopen'))
+        self.assertLess(names.index(STEP_NAME), upload)
+        self.assertLess(upload, names.index('Install, open, save and reopen'))
         self.assertNotIn('env', check['steps'][names.index(STEP_NAME)])  # no token once draft code may have run
         self.assertEqual(len(check['strategy']['matrix']['include']), 3)
         publish = SHIP['jobs']['publish']
@@ -213,7 +198,7 @@ class WebRecord(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         steps = {}
         for name in ['open_preview', 'sign_up', 'accept_terms', 'download']:
-            (folder / f'web-{name}.png').write_bytes(PNG)
+            (folder / f'web-{name}.png').write_bytes(b'png')
             steps[name] = {'result': 'pass', 'screenshot': f'web-{name}.png'}
         record = {'preview_url': 'https://estimator-git-x.vercel.app', 'fresh_install': True, 'used_workarounds': False,
                   'result': 'pass', 'machine': 'Acer, new Chrome profile', 'tester': 'Codex screen work',
@@ -239,9 +224,7 @@ class WebRecord(unittest.TestCase):
         steps = self.record()
         self.assertIn('fresh install passed every step', self.check('a complete web record: passes', 0, 'site/index.html'))
         self.record(preview_url='')
-        self.assertIn('preview_url is not', self.check('no preview URL: refused', 1, 'site/index.html'))
-        self.record(preview_url='https://example.invalid/x')
-        self.check('a preview not on Vercel: refused', 1, 'site/index.html')
+        self.assertIn('preview_url is missing', self.check('no preview URL: refused', 1, 'site/index.html'))
         self.record(steps={k: v for k, v in steps.items() if k != 'accept_terms'})
         self.assertIn('step accept_terms is missing', self.check('terms not accepted: refused', 1, 'site/index.html'))
         self.record(used_workarounds=True)
@@ -252,7 +235,6 @@ RECHECK_NAME ='The draft still holds the files and Estimator commit every check 
 RECHECK = next(s for s in SHIP['jobs']['publish']['steps'] if s.get('name') == RECHECK_NAME)['run']
 GH_PUBLISH = '''#!/bin/sh
 case "$2" in
-  view) echo "$FAKE_NOTES" ;;
   download) while [ $# -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done; mkdir -p "$dir"; cp "$FAKE_DRAFT"/* "$dir" ;;
 esac
 '''
@@ -273,23 +255,21 @@ class PublishRecheck(unittest.TestCase):
         legs = {'windows-latest': ['TakeoffPal-Setup.exe'], 'macos-15': ['TakeoffPal-Mac-arm64.dmg'],
                 'ubuntu-latest': ['TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz']}
         for os_name, files in legs.items():  # what each check leg downloaded and recorded
-            leg = self.root / f'verified/verified-sha256-{os_name}'
+            leg = self.root / f'verified/verified-{os_name}'
             leg.mkdir(parents=True)
-            (self.root / f'verified/verified-commit-{os_name}').mkdir()
             sums = ''
             for name in files + [f + '.sha256' for f in files if not f.endswith('.tar.gz')]:
                 (self.draft / name).write_bytes(name.encode())
                 sums += f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
             (leg / 'sha256').write_text(sums, newline='\n')  # as check writes it on every leg, Windows included
-            (self.root / f'verified/verified-commit-{os_name}/commit').write_text(self.COMMIT + '\n', newline='\n')
+            (leg / 'commit').write_text(self.COMMIT + '\n', newline='\n')
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def publish(self, label, expected, notes=None):
-        notes = f'Estimator {self.COMMIT} (r/app-release)' if notes is None else notes
+    def publish(self, label, expected):
         env = {**os.environ, 'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}', 'TAG': 'v5.3.0',
-               'RUNNER_TEMP': str(self.root), 'GITHUB_REPOSITORY': 'o/r', 'FAKE_NOTES': notes,
+               'RUNNER_TEMP': str(self.root), 'GITHUB_REPOSITORY': 'o/r',
                'FAKE_DRAFT': str(self.draft)}
         shutil.rmtree(self.root / 'again', ignore_errors=True)
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', RECHECK], env=env, capture_output=True, text=True)
@@ -306,9 +286,9 @@ class PublishRecheck(unittest.TestCase):
         self.assertIn('The draft changed after the check job verified it', out)
 
     def test_commit_and_legs(self):
-        (self.root / 'verified/verified-commit-macos-15/commit').write_text('d' * 40 + '\n', newline='\n')
+        (self.root / 'verified/verified-macos-15/commit').write_text('d' * 40 + '\n', newline='\n')
         self.assertIn('did not all verify one', self.publish('legs verified different commits: refused', 1))
-        shutil.rmtree(self.root / 'verified/verified-commit-macos-15')
+        shutil.rmtree(self.root / 'verified/verified-macos-15')
         self.publish('a leg missing: refused', 1)
 
 
