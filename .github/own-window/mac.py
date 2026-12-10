@@ -126,7 +126,11 @@ def walk(root, skip_web=False, limit=40000):
         out.append(n)
         if skip_web and n['AXRole'] == 'AXWebArea':
             continue
-        stack.extend((child, depth + 1) for child in reversed(n['AXChildren'] or []))
+        children = n['AXChildren'] or []
+        for name in ('AXRows', 'AXVisibleChildren') if not children and n['AXRole'] == 'AXList' else ():
+            err, value = AX.AXUIElementCopyAttributeValue(el, name, None)  # Qt may give a list's rows only here
+            children = children or (list(value) if not err and value else [])
+        stack.extend((child, depth + 1) for child in reversed(children))
     return out
 
 
@@ -726,11 +730,16 @@ def main():
     exercise(win, 'job open', done)
     settings(win, 'job open', done, name)
 
-    # Job > Open job: the Open panel, cancelled.
-    click_node(win, job_button(win, name, 10), 'the Job menu')
-    time.sleep(1.0)
-    shot('job-menu-clicked', 'right after clicking the Job menu (is the menu open?)')
-    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
+    # Job > Open job: the Open panel, cancelled. Qt may not attach a just-opened menu's items to its tree: open it again.
+    for attempt in (1, 2):
+        click_node(win, job_button(win, name, 10), 'the Job menu')
+        time.sleep(1.0)
+        shot('job-menu-clicked', f'right after clicking the Job menu (is the menu open?), try {attempt}')
+        item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
+        if item is not None or attempt == 2:
+            break
+        press(ESCAPE)
+        time.sleep(1.0)
     check('the Job menu shows Open job', item is not None)
     if item is None:
         dump(win.page(), 'job-menu')
