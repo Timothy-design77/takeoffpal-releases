@@ -1,0 +1,198 @@
+name: Windows sign
+# Signs the Windows installer of one Build draft (build-<commit8>) in TakeoffPal LLC's name with SSL.com eSigner and puts
+# it back on the same draft. Start it by hand after Build, before the draft gets its public tag and Ship; it never
+# publishes. Build never calls it, so automatic builds never wait on the signing environment and stay unsigned.
+# - Only the approved build: the draft's Setup.exe must have the SHA-256 given at dispatch. Its build is unpacked and
+#   wrapped again by Estimator's own ship/windows at the draft's commit with the pinned NSIS 3.11 that Build uses, so the
+#   uninstaller NSIS writes is signed too; the signed Setup.exe must unpack to exactly the same files.
+# - The source job holds no signing credential (ship environment, for Estimator's read key only). The sign job runs in
+#   the `signing` environment (main only; Tim approves each run), which holds the four ES_* secrets; only the step that
+#   signs sees them, and the GitHub token only the steps that download or upload. CodeSignTool is pinned by SHA-256 and
+#   its output never reaches the log. Every signature must be valid, timestamped and the LLC's (check-signature.ps1).
+# - No ES_* secret set: the run succeeds and the unsigned Setup.exe stays. Some but not all: the run fails.
+# - Nothing on the draft changes until the last step, which first checks the draft still holds the approved Setup.exe.
+#   After it the draft holds a new SHA-256, so a rerun refuses; to sign again, dispatch with the draft's current one.
+#   Ship's own checks (Setup.exe against its .sha256, this gate) catch an upload cut off halfway.
+run-name: Windows sign ${{ inputs.tag }} Setup ${{ inputs.setup_sha256 }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Build draft holding the unsigned TakeoffPal-Setup.exe (build-<commit8>)
+        required: true
+      setup_sha256:
+        description: SHA-256 of that unsigned TakeoffPal-Setup.exe
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: ship  # never while Ship checks or publishes a draft
+
+env:
+  TAG: ${{ inputs.tag }}
+  SETUP_SHA256: ${{ inputs.setup_sha256 }}
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
+    permissions:
+      contents: write  # only to read the draft release
+    outputs:
+      commit: ${{ steps.estimator.outputs.commit }}
+    steps:
+      - name: The draft holds the approved Setup.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          echo "$TAG" | grep -qxE 'build-[0-9a-f]{8}' || { echo "::error::Sign a Build draft (build-<commit8>), not: $TAG"; exit 1; }
+          echo "$SETUP_SHA256" | grep -qxE '[0-9a-f]{64}' || { echo "::error::setup_sha256 must be 64 lowercase hex digits"; exit 1; }
+          digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | .assets[] | select(.name == "TakeoffPal-Setup.exe") | .digest')"
+          [ "$digest" = "sha256:$SETUP_SHA256" ] || { echo "::error::The draft's Setup.exe is '$digest', not the approved $SETUP_SHA256"; exit 1; }
+      - name: Estimator's ship/windows and version at the draft's commit, which must be on r/app-release
+        id: estimator
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -eu
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+          rm "$RUNNER_TEMP/estimator-key"
+          cd "$RUNNER_TEMP/estimator"
+          commit="$(git rev-parse --verify --quiet "${TAG#build-}^{commit}")" || { echo "::error::Estimator has no single commit ${TAG#build-}"; exit 1; }
+          git merge-base --is-ancestor "$commit" HEAD || { echo "::error::$commit is not on r/app-release"; exit 1; }
+          mkdir "$RUNNER_TEMP/nsis"
+          git archive "$commit" ship/windows | tar -x -C "$RUNNER_TEMP/nsis" --strip-components=2
+          test -f "$RUNNER_TEMP/nsis/Estimator.nsi"
+          git show "$commit:pyproject.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' > "$RUNNER_TEMP/nsis/VERSION"
+          test -s "$RUNNER_TEMP/nsis/VERSION"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: estimator-ship-windows
+          path: ${{ runner.temp }}/nsis
+          retention-days: 1
+
+  sign:
+    needs: source
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: signing  # main only; Tim approves each run
+    permissions:
+      contents: write  # to replace Setup.exe on the draft
+    env:
+      COMMIT: ${{ needs.source.outputs.commit }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Which eSigner secrets are set (presence only, never the values)
+        id: ready
+        shell: bash
+        env:
+          HAS: ${{ secrets.ES_USERNAME != '' }} ${{ secrets.ES_PASSWORD != '' }} ${{ secrets.ES_CREDENTIAL_ID != '' }} ${{ secrets.ES_TOTP_SECRET != '' }}
+        run: |
+          case "$HAS" in
+            'false false false false') echo "No eSigner secret is set; the unsigned Setup.exe stays on the draft."; echo sign=false >> "$GITHUB_OUTPUT" ;;
+            'true true true true') echo sign=true >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Set all four of ES_USERNAME ES_PASSWORD ES_CREDENTIAL_ID ES_TOTP_SECRET or none (set: $HAS)"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        if: steps.ready.outputs.sign == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: steps.ready.outputs.sign == 'true'
+        with:
+          name: estimator-ship-windows
+          path: ${{ runner.temp }}/nsis
+      - name: Download the approved Setup.exe and unpack its build
+        if: steps.ready.outputs.sign == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p TakeoffPal-Setup.exe -D "$env:RUNNER_TEMP\in"
+          if ($LASTEXITCODE) { exit 1 }
+          $setup = "$env:RUNNER_TEMP\in\TakeoffPal-Setup.exe"
+          if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower() -ne $env:SETUP_SHA256) { Write-Error 'The draft''s Setup.exe is not the approved one'; exit 1 }
+          7z x -y "-o$env:RUNNER_TEMP\unpacked" -- $setup | Out-Null
+          if ($LASTEXITCODE) { exit 1 }
+          # NSIS would read a literal $PLUGINSDIR in /DBUILD as its own variable.
+          Rename-Item -LiteralPath "$env:RUNNER_TEMP\unpacked\`$PLUGINSDIR" -NewName PLUGINSDIR
+          $build = "$env:RUNNER_TEMP\unpacked\PLUGINSDIR\build"
+          $source = (Get-Content -Raw -LiteralPath "$build\build-manifest.json" | ConvertFrom-Json).source_commit
+          if ($source -cne $env:COMMIT) { Write-Error "The installer holds a build of '$source', not $env:COMMIT"; exit 1 }
+          "BUILD=$build" >> $env:GITHUB_ENV
+      - name: Pinned NSIS 3.11 (as Build uses) and SSL.com's CodeSignTool 1.3.2, before any credential is present
+        if: steps.ready.outputs.sign == 'true'
+        run: |
+          $tools = "$env:RUNNER_TEMP\tools"
+          New-Item -ItemType Directory $tools | Out-Null
+          $pins = @{
+            'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download' = @('nsis.zip', 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1')
+            'https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.2/CodeSignTool-v1.3.2-windows.zip' = @('cst.zip', '4afc32e8b7f79bbe1de7e4e7049aaad4e0f754357613b9bbec0e3052f06fd36b')
+          }
+          foreach ($url in $pins.Keys) {
+            $name, $sha = $pins[$url]
+            curl.exe -sSfL -o "$tools\$name" $url
+            if ($LASTEXITCODE) { exit 1 }
+            if ((Get-FileHash -LiteralPath "$tools\$name" -Algorithm SHA256).Hash.ToLower() -ne $sha) { Write-Error "$name is not the pinned download"; exit 1 }
+          }
+          Expand-Archive -LiteralPath "$tools\nsis.zip" -DestinationPath $tools
+          Expand-Archive -LiteralPath "$tools\cst.zip" -DestinationPath "$tools\cst"
+          "MAKENSIS=$tools\nsis-3.11\makensis.exe" >> $env:GITHUB_ENV
+          "CODESIGNTOOL_DIR=$tools\cst" >> $env:GITHUB_ENV
+          "CODESIGNTOOL_JAVA=$env:JAVA_HOME_17_X64\bin\java.exe" >> $env:GITHUB_ENV  # not the 2019 JDK inside the zip
+      - name: Wrap the build again with Estimator's NSIS, signing the uninstaller as NSIS writes it, then sign Setup.exe
+        if: steps.ready.outputs.sign == 'true'
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_CREDENTIAL_ID: ${{ secrets.ES_CREDENTIAL_ID }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: |
+          $nsis = "$env:RUNNER_TEMP\nsis"
+          $out = "$env:RUNNER_TEMP\out"
+          New-Item -ItemType Directory $out | Out-Null
+          $version = (Get-Content -Raw -LiteralPath "$nsis\VERSION").Trim()
+          $hook = "$env:GITHUB_WORKSPACE\.github\windows\esigner-sign.ps1"
+          # One line added to Estimator's script: NSIS hands each uninstaller it writes to the hook and stops unless it exits 0.
+          Add-Content -LiteralPath "$nsis\Estimator.nsi" -Value "`r`n!uninstfinalize 'pwsh -NoProfile -NonInteractive -File `"$hook`" `"%1`"' = 0"
+          Push-Location $nsis
+          & $env:MAKENSIS /V2 /DTESTER "/DBUILD=$env:BUILD" "/DVERSION=$version" "/DOUTDIR=$out" Estimator.nsi
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          Move-Item -LiteralPath "$out\Estimator-Setup-$version.exe" -Destination "$out\TakeoffPal-Setup.exe"
+          & "$env:GITHUB_WORKSPACE\.github\windows\esigner-sign.ps1" "$out\TakeoffPal-Setup.exe"
+          exit $LASTEXITCODE
+      - name: The signed Setup.exe holds exactly the approved files
+        if: steps.ready.outputs.sign == 'true'
+        run: |
+          7z x -y "-o$env:RUNNER_TEMP\repacked" -- "$env:RUNNER_TEMP\out\TakeoffPal-Setup.exe" | Out-Null
+          if ($LASTEXITCODE) { exit 1 }
+          Rename-Item -LiteralPath "$env:RUNNER_TEMP\repacked\`$PLUGINSDIR" -NewName PLUGINSDIR
+          function Get-Tree($root) {
+            Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName).Hash) $($_.FullName.Substring($root.Length))" } | Sort-Object
+          }
+          $differ = Compare-Object @(Get-Tree "$env:RUNNER_TEMP\unpacked") @(Get-Tree "$env:RUNNER_TEMP\repacked")
+          if ($differ) { $differ | Select-Object -First 20 | Out-String | Write-Host; Write-Error 'The signed Setup.exe holds other files than the approved one'; exit 1 }
+          & "$env:GITHUB_WORKSPACE\.github\windows\check-signature.ps1" "$env:RUNNER_TEMP\out\TakeoffPal-Setup.exe"
+          exit $LASTEXITCODE
+      - name: Replace Setup.exe and its .sha256 on the draft, if it still holds the approved one
+        if: steps.ready.outputs.sign == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = "$env:RUNNER_TEMP\out"
+          $sha = (Get-FileHash -LiteralPath "$out\TakeoffPal-Setup.exe" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$out\TakeoffPal-Setup.exe.sha256", "$sha  TakeoffPal-Setup.exe`n")
+          $draft = gh release view $env:TAG -R $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
+          $digest = if ($draft.isDraft) { ($draft.assets | Where-Object name -eq 'TakeoffPal-Setup.exe').digest }
+          if ($digest -ne "sha256:$env:SETUP_SHA256") { Write-Error "The draft changed while signing (Setup.exe is now '$digest')"; exit 1 }
+          gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$out\TakeoffPal-Setup.exe" "$out\TakeoffPal-Setup.exe.sha256"
+          if ($LASTEXITCODE) { exit 1 }
+          "Signed TakeoffPal-Setup.exe $sha is on draft $env:TAG" >> $env:GITHUB_STEP_SUMMARY
