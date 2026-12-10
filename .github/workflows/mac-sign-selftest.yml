@@ -12,6 +12,7 @@ on:
       - .github/mac-manifest.py
       - .github/macos-entitlements.plist
       - .github/signing-policy.json
+      - .github/check-e2e-record.py
       - .github/tests/**
       - .github/workflows/**
   workflow_dispatch:
@@ -36,6 +37,8 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Ship's Mac gate with Apple's tools stubbed
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
+      - name: Ship's E2E record step
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
       - name: Workflow lint
         if: runner.os == 'Linux'
         run: |
