@@ -285,10 +285,25 @@ def job_button(win, name, seconds=5):
                     and (name_of(e).startswith(name) or value(e) == name), seconds)
 
 
+def session_choice():
+    """The app's own close choice (a task dialog; Windows only, since Oct 2026): its 'Shut down Takeoff Pal' button."""
+    for w in Desktop(backend='win32').windows(class_name='#32770', visible_only=True):
+        for e in Desktop(backend='uia').window(handle=w.handle).descendants():
+            if name_of(e) == 'Shut down Takeoff Pal':
+                return e
+    return None
+
+
 def quit_app(win, attempt):
-    """Close the window (Alt+F4), as an estimator quits on Windows: every Takeoff Pal process ends."""
+    """Close the window (Alt+F4), as an estimator quits on Windows. The session then asks what to do (Shut down, Keep
+    running in background, Reopen); Shut down Takeoff Pal ends every Takeoff Pal process."""
     win.front()
     keyboard.send_keys('%{F4}')
+    button = wait(session_choice, 30, 1.0)
+    shot(f'quit-{attempt}-choice', f'quit {attempt}: after Alt+F4, the session close choice')
+    if check(f'quit {attempt}: closing the window asks what to do with the session', button is not None,
+             describe(top_windows())):
+        click(button, 'Shut down Takeoff Pal')
     gone = wait(lambda: not app_pids(), 60, 1)
     check(f'quit {attempt}: closing the window ends every Takeoff Pal process', gone,
           'still running: ' + '; '.join(leftover(pid) for pid in app_pids()))
