@@ -4,7 +4,6 @@ Usage: python3 mac.py <proof folder>; the app is already in /Applications; TAKEO
 import re
 import subprocess
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -12,8 +11,8 @@ import ApplicationServices as AX
 import Quartz
 from CoreFoundation import CFGetTypeID
 
-from proofkit import (KEY, OUT, check, consent_first, finish, job_state, library, locked_before_key, log, page_errors,
-                      plan_pdf, readers, record_shot, redact, remember, remembered, session, sha256, shot_name,
+from proofkit import (KEY, OUT, BrowserWatch, check, consent_first, finish, job_state, library, locked_before_key, log, page_errors,
+                      plan_pdf, processes, readers, record_shot, redact, remember, remembered, session, sha256, shot_name,
                       uninstall, unlocked, wait)
 
 APP = Path('/Applications/Takeoff Pal.app')
@@ -28,31 +27,10 @@ RETURN, ESCAPE = 36, 53
 
 
 # --- processes and windows -------------------------------------------------------------------------------------------
-def processes():
-    rows = {}
-    for line in subprocess.run(['ps', '-axo', 'pid=,comm='], capture_output=True, text=True).stdout.splitlines():
-        pid, _, comm = line.strip().partition(' ')
-        rows[int(pid)] = comm.strip()
-    return rows
-
 
 def app_pids():
     return [pid for pid, comm in processes().items() if comm.startswith(str(APP) + '/')]
 
-
-class BrowserWatch(threading.Thread):
-    """Every browser process that starts while the app runs (the published Mac build opened one: the bug)."""
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.before = {pid for pid, comm in processes().items() if BROWSER.search(comm)}
-        self.seen = {}
-
-    def run(self):
-        while True:
-            for pid, comm in processes().items():
-                if BROWSER.search(comm) and pid not in self.before:
-                    self.seen.setdefault(pid, comm)
-            time.sleep(0.5)
 
 
 def windows():
@@ -650,8 +628,8 @@ def agree_and_unlock(win, s):
     locked_before_key(s)
     click_node(win, field, 'License key')
     time.sleep(0.3)
+    shot('license-key', 'the license key box in the app window (photographed before the key is typed)')
     type_text(KEY)
-    shot('license-key', 'the license key typed (shown as dots) in the app window')
     unlock = button(win, 'Unlock', 10)
     if unlock is not None:
         click_node(win, unlock, 'Unlock')
@@ -677,6 +655,19 @@ def total(win):
     return next((label(n) for n in win.page() if n['AXRole'] == 'AXButton' and label(n).startswith('Total')), None)
 
 
+def plan_viewer(win):
+    """The open job's plan on screen: the Plan viewer region (None until it shows)."""
+    return win.find(lambda n: label(n) == 'Plan viewer', 30)
+
+
+CRASHES = Path.home() / 'Library/Logs/DiagnosticReports'
+
+
+def crash_reports():
+    """macOS's crash reports of the app's processes (the bundle's Python); `open` gives no exit code to check."""
+    return {p.name for p in CRASHES.glob('*') if any(w in p.name.lower() for w in ('python', 'takeoff'))}
+
+
 def job_button(win, name, seconds=5):
     """The Job menu's button, which shows the open job's name."""
     return win.find(lambda n: n['AXRole'] in ('AXPopUpButton', 'AXMenuButton') and name in (text_of(n, 'AXTitle'), text_of(n, 'AXValue')),
@@ -689,7 +680,8 @@ def main():
     if not trusted:
         finish('macOS')
     plan = plan_pdf(Path.home() / 'T709 plans' / 'Proof Plan.pdf')
-    watch = BrowserWatch()
+    crashed_before = crash_reports()
+    watch = BrowserWatch(BROWSER.search)
     watch.start()
     log(f'browsers running before launch: {len(watch.before)}')
     starts(watch)
@@ -731,9 +723,9 @@ def main():
     if panel:
         check('the Open panel closes on Open', go_to(win, plan, 'choose-plans'))
     name = plan.stem  # Choose plans names the job after the first plan
-    opened = job_button(win, name, 120)
+    opened = job_button(win, name, 120) and plan_viewer(win)
     shot('job-created', 'the new job from Proof Plan.pdf, open in the window')
-    if not check('a new job opens from the chosen plan', opened is not None, f'job {name!r}'):
+    if not check('a new job opens from the chosen plan, its plan in the Plan viewer', opened is not None, f'job {name!r}'):
         dump(win.page(), 'job-created')
         finish('macOS')
     time.sleep(5)
@@ -795,7 +787,10 @@ def main():
 
     win = launch(watch, 2, PRIVATE / 'session-2.json')
     s = session(PRIVATE / 'session-2.json')
-    if win is None or not ready(win) or not check("launch 2: the app's local session is ready", s is not None):
+    if win is None or not ready(win):
+        check('launch 2: the app page shows in a window', False, describe(windows()))
+        finish('macOS')
+    if not check("launch 2: the app's local session is ready", s is not None):
         finish('macOS')
     unlocked(s, 'The saved key opens TakeoffPal at the next launch')
     win.front()
@@ -807,7 +802,7 @@ def main():
         shot('open-saved-job-panel', 'Open saved job: the macOS Open panel')
         if check('Open saved job opens the macOS Open panel', panel):
             check('the Open panel closes on Open', go_to(win, saved, 'open-saved-job'))
-        reopened = job_button(win, name, 90)
+        reopened = job_button(win, name, 90) and plan_viewer(win)
         time.sleep(5)
         shot('job-reopened', f"the saved job '{name}' reopened through the Open panel, its count on the sheet")
         after = total(win)
@@ -825,6 +820,9 @@ def main():
         page_errors(DATA)
         uninstall(APP, saved, kept, DATA)
     check('no browser started at any point', not watch.seen, '; '.join(watch.seen.values()) or 'none')
+    crashed = crash_reports() - crashed_before
+    check('the app never crashed (no new crash report; a crash, not a non-zero exit)', not crashed,
+          ', '.join(sorted(crashed)) or 'none')
     finish('macOS')
 
 

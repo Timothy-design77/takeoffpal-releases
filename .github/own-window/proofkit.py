@@ -1,10 +1,12 @@
-"""T-709 own-window proof: the checks, screenshots and README every OS driver shares. Never writes the key or a session."""
+"""Own-window proof (T-709, Ship): the checks, screenshots and README every OS driver shares. Never writes the key or a session."""
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,6 +44,31 @@ def shot_name(name):
 def record_shot(file, what):
     shots.append((file, redact(what)))
     log(f'screenshot {file}: {what}')
+
+
+def processes():
+    """{pid: command} of every process (ps -A works the same on macOS and Linux)."""
+    rows = {}
+    for line in subprocess.run(['ps', '-Ao', 'pid=,comm='], capture_output=True, text=True).stdout.splitlines():
+        pid, _, comm = line.strip().partition(' ')
+        rows[int(pid)] = comm.strip()
+    return rows
+
+
+class BrowserWatch(threading.Thread):
+    """Every browser process that starts while the proof runs (is_browser: a command that is a browser)."""
+    def __init__(self, is_browser):
+        super().__init__(daemon=True)
+        self.is_browser = is_browser
+        self.before = {pid for pid, comm in processes().items() if is_browser(comm)}
+        self.seen = {}
+
+    def run(self):
+        while True:
+            for pid, comm in processes().items():
+                if self.is_browser(comm) and pid not in self.before:
+                    self.seen.setdefault(pid, comm)
+            time.sleep(0.5)
 
 
 def plan_pdf(path):
@@ -183,9 +210,8 @@ def finish(platform):
     run = f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/" \
           f"{os.environ.get('GITHUB_RUN_ID', '')}"
     failed = [r for r in results if not r[0]]
-    lines = [f'# T-709 own-window proof: {platform}', '',
+    lines = [f'# Own-window proof: {platform}', '',
              f'- Run: {run}', f"- Build tag: {os.environ.get('TAG', '?')}",
-             f"- Estimator commit: {os.environ.get('ESTIMATOR_COMMIT', '?')}",
              f"- Result: {'FAIL' if failed else 'PASS'} ({len(results) - len(failed)} of {len(results)} checks passed)", '',
              '## Checks', '', '| Result | Check | Detail |', '|---|---|---|']
     lines += [f"| {'PASS' if ok else 'FAIL'} | {name} | {detail.replace('|', '/')[:300]} |" for ok, name, detail in results]

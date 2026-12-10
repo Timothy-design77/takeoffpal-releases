@@ -9,46 +9,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 import uuid
 from pathlib import Path
 
-from proofkit import (KEY, OUT, api, check, consent_first, finish, job_state, library, locked_before_key, log, page_errors,
+from proofkit import (KEY, OUT, BrowserWatch, api, check, consent_first, finish, job_state, library, locked_before_key, log, page_errors,
                       plan_pdf, readers, record_shot, redact, remember, remembered, session, sha256, shot_name,
                       uninstall, unlocked, wait)
 
 BROWSER = re.compile(r'^(chrome|google-chrome|chromium|chromium-browse|firefox|firefox-bin|msedge|microsoft-edge|brave)')
 XDG = Path(os.environ.get('XDG_DATA_HOME', ''))
 DATA = (XDG if XDG.is_absolute() else Path.home() / '.local' / 'share') / 'Estimator'
-PRIVATE = Path(tempfile.mkdtemp(prefix='takeoffpal-session-'))  # the session files: never in the proof folder
+PRIVATE = Path(tempfile.mkdtemp(prefix='takeoffpal-session-'))  # session files and raw app output: never in the proof folder
 
 
 def run(*args):
     return subprocess.run(args, capture_output=True, text=True).stdout.strip()
 
 
-def processes():
-    rows = {}
-    for line in run('ps', '-eo', 'pid=,comm=').splitlines():
-        pid, _, comm = line.strip().partition(' ')
-        rows[int(pid)] = comm.strip()
-    return rows
-
-
-class BrowserWatch(threading.Thread):
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.before = {pid for pid, comm in processes().items() if BROWSER.match(comm)}
-        self.seen = {}
-
-    def run(self):
-        while True:
-            for pid, comm in processes().items():
-                if BROWSER.match(comm) and pid not in self.before:
-                    self.seen.setdefault(pid, comm)
-            time.sleep(0.5)
 
 
 def shot(name, what):
@@ -79,7 +58,7 @@ def launch(app, watch, number, *args):
     """Start the installed AppImage; its own window must show and no browser start. With a session file: its API too."""
     file = PRIVATE / f'session-{number}.json' if number > 1 else None
     argv = [str(app), *(['--session-file', str(file)] if file else []), *args]
-    child = subprocess.Popen(argv, stdout=open(OUT / f'app-output-{number}.txt', 'w'), stderr=subprocess.STDOUT,
+    child = subprocess.Popen(argv, stdout=open(PRIVATE / f'app-output-{number}.txt', 'w'), stderr=subprocess.STDOUT,
                              env={**os.environ, 'APPIMAGE_EXTRACT_AND_RUN': '1'})
     own = wait(own_windows, 180, 1)
     time.sleep(15)  # the page draws
@@ -104,8 +83,8 @@ def stop(child, number):
         child.kill()
     run('pkill', '-f', 'appimage_extracted_')
     wait(lambda: not own_windows(), 30, 1)
-    output = OUT / f'app-output-{number}.txt'
-    output.write_text(redact(output.read_text(errors='replace'))[-4000:])
+    output = (PRIVATE / f'app-output-{number}.txt').read_text(errors='replace')  # raw output never reaches the artifact
+    (OUT / f'app-output-{number}.txt').write_text(redact(output)[-4000:])
 
 
 def close(s, child, number):
@@ -117,6 +96,14 @@ def close(s, child, number):
         code = None
     check(f'Application exits cleanly {number}', code == 0, f'exit {code}')
     stop(child, number)
+
+
+def page_started(number):
+    """The window's page ran: once the Beta Agreement is accepted it logs session.start, one per launch (3 and 4)."""
+    def starts():
+        return sum(f.read_text(errors='replace').count('"session.start"') for f in (DATA / 'logs').glob('estimator.log*'))
+    count = wait(lambda: starts() >= number - 2 and starts(), 30, 1)
+    check(f"launch {number}: the window's page started (session.start in the app log)", bool(count), f'{starts()} so far')
 
 
 def new_job(s, plan):
@@ -142,18 +129,10 @@ def main():
     app.chmod(0o755)
     check('the AppImage installs in ~/Applications (the same bytes, executable)',
           sha256(app) == sha256(image) and os.access(app, os.X_OK), str(app))
-    watch = BrowserWatch()
+    watch = BrowserWatch(BROWSER.match)
     watch.start()
 
     child, own, _ = launch(app, watch, 1)  # as a double-click starts it
-    if own:
-        tree = run('xwininfo', '-root', '-tree')
-        (OUT / 'xwininfo.txt').write_text('\n'.join(line for line in tree.splitlines() if 'Takeoff Pal' in line) + '\n')
-        subprocess.run(['xdotool', 'windowactivate', own[0]['wid']], capture_output=True)
-        time.sleep(2)
-        file = shot_name('window')
-        subprocess.run(['scrot', '-o', '-u', '-q', '80', str(OUT / file)], check=False)
-        record_shot(file, 'the Takeoff Pal window alone (its first screen, the Beta Agreement)')
     check('the app is still running', child.poll() is None, f'exit {child.poll()}')
     stop(child, 1)
 
@@ -175,8 +154,7 @@ def main():
     check('Create and save a job from a plan', bool(job) and Path(job).exists() and len(documents) == 1,
           f'{job}; {len(documents)} plan(s); generation {generation}')
     readers(s)
-    time.sleep(10)  # the window shows the new job
-    shot('saved', 'the new job from Proof Plan.pdf, open in the window')
+    page_started(3)
     close(s, child, 3)
     if not (job and Path(job).exists()):
         finish('Linux')
@@ -185,7 +163,8 @@ def main():
     after = job_state(s)
     check('Saved job and plan reopen after process restart', after == before, f'saved {before}, reopened {after}')
     remembered(s, proof)
-    shot('reopened', 'the saved job reopened in the window')
+    page_started(4)
+    shot('reopened', 'the saved job reopened in the window, its plan drawn')
     close(s, child, 4)
 
     page_errors(DATA)
