@@ -4,7 +4,8 @@ Ship publishes an installer whose platform's front end changed since the last La
 record here (`.github/check-e2e-record.py` lists which Estimator paths count for which platform). A real person, or a
 screen-work session on a real machine, installs the exact draft installer as a new customer would and records it.
 
-One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it:
+One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots (PNG, JPEG or WebP)
+beside it:
 
 ```
 e2e/v5.3.0/macos.json
@@ -47,7 +48,7 @@ A pull request into Estimator's `site/legal-pages-live` (what Vercel serves as t
 customer sees (the `web` paths in `.github/check-e2e-record.py`) needs `e2e/<tree>/web.json` in that PR, where
 `<tree>` is `git rev-parse HEAD:site` at the PR's head, so committing the record does not change what it covers. Its
 required check, Site E2E record, runs this checker. Same fields as above, except `preview_url` (the PR's deployed Vercel
-preview, `https://...`) replaces `installer_sha256`, `fresh_install` means a new browser profile, and the steps, in a
+preview, `https://<name>.vercel.app`) replaces `installer_sha256`, `fresh_install` means a new browser profile, and the steps, in a
 real browser on that preview, are:
 
 - `open_preview`: the home page and every changed page.

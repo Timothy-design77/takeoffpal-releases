@@ -10,6 +10,7 @@ a complete passing record; exit 1 with one line per problem otherwise."""
 import fnmatch
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -20,9 +21,10 @@ FRONTEND = {  # Estimator paths a customer sees on each platform; a trailing / i
               'requirements-macos*.lock'],
     'linux': SHARED + ['ship/unix/', 'scripts/build_unix_beta.py', 'scripts/linux_*', 'requirements.lock'],
     # takeoffpal.com: its pages, styles, script, images and routes, and the API files that render customer pages and text
-    'web': ['site/*.html', 'site/*.css', 'site/site.js', 'site/assets/', 'site/vercel.json', 'site/api/_pages.py',
-            'site/api/_signup_page.py', 'site/api/_microcopy.json'],
+    'web': ['site/*.html', 'site/*.css', 'site/site.js', 'site/assets/', 'site/vercel.json', 'site/.vercelignore',
+            'site/api/_pages.py', 'site/api/_signup_page.py', 'site/api/register.py', 'site/api/_microcopy.json'],
 }
+IMAGES = (b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'RIFF')  # PNG, JPEG, WebP
 STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
 WEB_STEPS = ['open_preview', 'sign_up', 'accept_terms', 'download']
 
@@ -42,8 +44,8 @@ def problems(tag, platform, installer, records):
         return [f'{record_path} is not a JSON object']
     out = []
     if platform == 'web':  # the record's folder names the site tree it covers; the preview is where it ran
-        if not str(record.get('preview_url', '')).startswith('https://'):
-            out.append('preview_url is missing (the deployed Vercel preview of this PR)')
+        if not re.fullmatch(r'https://[a-z0-9-]+\.vercel\.app(/\S*)?', str(record.get('preview_url', ''))):
+            out.append('preview_url is not https://<preview>.vercel.app (the deployed Vercel preview of this PR)')
     else:
         sha = hashlib.sha256(Path(installer).read_bytes()).hexdigest()
         if str(record.get('installer_sha256', '')).lower() != sha:
@@ -66,8 +68,8 @@ def problems(tag, platform, installer, records):
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
         shot = record_path.parent / str(step.get('screenshot') or '?')
-        if not shot.is_file() or shot.stat().st_size == 0:
-            out.append(f'step {name} screenshot {shot} is missing or empty')
+        if not shot.is_file() or not shot.read_bytes().startswith(IMAGES):
+            out.append(f'step {name} screenshot {shot} is missing or not a PNG, JPEG or WebP image')
     return out
 
 
