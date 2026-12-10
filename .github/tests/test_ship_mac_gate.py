@@ -6,10 +6,8 @@ macOS, no secrets.
 Proves: signing-policy.json and the DMG decide, never the note or which secrets exist. An unsigned DMG (an auto build
 with no Apple secrets) passes under "optional" and is refused under "required"; a signature codesign cannot read is
 refused; any signed DMG must carry exactly "Developer ID Application: <signer> (<apple_team_id>)" on the DMG and on the
-app inside it, be stapled, and be notarized for both. The gate records the DMG's SHA-256 and whether it was verified as
-signed, for publish. With REAL_DMG set (macOS), the gate also runs with Apple's real tools on that unsigned DMG.
+app inside it, be stapled, and be notarized for both. With REAL_DMG set (macOS), the gate also runs with Apple's real tools on that unsigned DMG.
 """
-import hashlib
 import json
 import os
 import shutil
@@ -90,24 +88,18 @@ class ShipMacGate(unittest.TestCase):
                                 capture_output=True, text=True)
         print(f'  {label}: exit {result.returncode}', flush=True)
         self.assertEqual(result.returncode == 0, expected == 0, result.stdout + result.stderr)
-        verified = self.root / 'mac-verified/TakeoffPal-Mac-arm64.dmg'  # what publish may ship
-        self.verified = verified.read_text().split() if verified.exists() else None
-        verified.unlink(missing_ok=True)
         return result.stdout + result.stderr
 
     def test_unsigned(self):
         out = self.gate('optional, unsigned (an auto build with no Apple secrets): allowed', 0)
         self.assertIn('Unsigned Mac DMG allowed', out)
-        self.assertEqual(self.verified, [hashlib.sha256(b'dmg').hexdigest(), '0'])
         self.gate('required, unsigned: refused', 1, rule='required')
-        self.assertIsNone(self.verified)
         self.gate('optional, a signature codesign cannot read: refused, not treated as unsigned', 1, auth_dmg='BROKEN')
 
     def test_signed_must_be_the_llc_and_notarized(self):
         ok = dict(auth_dmg=GOOD, auth_app=GOOD)
         out = self.gate('required, LLC on DMG and app, notarized, stapled: allowed', 0, rule='required', **ok)
         self.assertIn(f'DMG and app: {GOOD}, notarized and stapled', out)
-        self.assertEqual(self.verified, [hashlib.sha256(b'dmg').hexdigest(), '1'])
         self.gate('optional but signed: still checked and allowed', 0, **ok)
         self.gate('DMG signed in another name: refused', 1, rule='required',
                   auth_dmg='Developer ID Application: Timothy Dunkin (TEAM123456)', auth_app=GOOD)

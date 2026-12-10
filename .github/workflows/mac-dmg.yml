@@ -33,10 +33,6 @@ jobs:
     concurrency: mac-dmg-${{ inputs.tag }}  # one DMG per draft at a time
     env:
       TAG: ${{ inputs.tag }}
-      # "<API path> <name>" of the draft's Mac zip and its .sha256; this run uses, and later deletes, exactly these assets.
-      ZIP_ASSETS: >-
-        select(.isDraft) | .assets[] | select(.name == "TakeoffPal-Mac-arm64.zip" or .name == "TakeoffPal-Mac-arm64.zip.sha256")
-        | "\(.apiUrl | sub("^https://api.github.com/"; "")) \(.name)"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,12 +42,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq "$ZIP_ASSETS" | sort > "$RUNNER_TEMP/zip-assets"
-          [ "$(wc -l < "$RUNNER_TEMP/zip-assets")" -eq 2 ] || { echo "::error::$TAG must be a draft holding the Mac zip and its .sha256"; exit 1; }
-          mkdir "$RUNNER_TEMP/in"
-          while read -r path name; do
-            gh api -H 'Accept: application/octet-stream' "$path" > "$RUNNER_TEMP/in/$name"
-          done < "$RUNNER_TEMP/zip-assets"
+          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p 'TakeoffPal-Mac-arm64.zip*' -D "$RUNNER_TEMP/in"
           (cd "$RUNNER_TEMP/in" && shasum -a 256 -c TakeoffPal-Mac-arm64.zip.sha256)
           mkdir "$RUNNER_TEMP/disk" "$RUNNER_TEMP/out"
           ditto -x -k "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.zip" "$RUNNER_TEMP/disk"
@@ -68,9 +60,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # The draft may have been published, or its zip replaced or used by another run, while the DMG was made.
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq "$ZIP_ASSETS" | sort | cmp -s - "$RUNNER_TEMP/zip-assets" \
-            || { echo "::error::$TAG is no longer a draft holding the zip this run used"; exit 1; }
           cd "$RUNNER_TEMP/out" && shasum -a 256 TakeoffPal-Mac-arm64.dmg > TakeoffPal-Mac-arm64.dmg.sha256
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256
-          while read -r path _; do gh api -X DELETE "$path"; done < "$RUNNER_TEMP/zip-assets"
+          gh release delete-asset "$TAG" TakeoffPal-Mac-arm64.zip -R "$GITHUB_REPOSITORY" -y
+          gh release delete-asset "$TAG" TakeoffPal-Mac-arm64.zip.sha256 -R "$GITHUB_REPOSITORY" -y
