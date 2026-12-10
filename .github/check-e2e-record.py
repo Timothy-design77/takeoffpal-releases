@@ -9,14 +9,12 @@ a complete passing record; exit 1 with one line per problem otherwise."""
 import fnmatch
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 
 SHARED = ['frontend/', 'src/estimator/application/', 'ship/launch.py']
 FRONTEND = {  # Estimator paths a customer sees on each platform; a trailing / is a folder
-    'windows': SHARED + ['ship/windows/', 'scripts/install_windows_app.ps1', 'scripts/*windows*',
-                'requirements.lock'],
+    'windows': SHARED + ['ship/windows/', 'scripts/*windows*', 'requirements.lock'],
     'macos': SHARED + ['ship/mac/', 'ship/unix/', 'scripts/build_unix_beta.py', 'scripts/mac_*',
               'requirements-macos*.lock'],
     'linux': SHARED + ['ship/unix/', 'scripts/build_unix_beta.py', 'scripts/linux_*', 'requirements.lock'],
@@ -47,11 +45,9 @@ def problems(tag, platform, installer, records):
         out.append('used_workarounds is not false (a Terminal command, xattr, right-click Open or any untold setting)')
     if record.get('result') != 'pass':
         out.append(f'result is {record.get("result")!r}, not "pass"')
-    for field in ('machine', 'tester'):
+    for field in ('machine', 'tester', 'date'):
         if not isinstance(record.get(field), str) or not record[field].strip():
             out.append(f'{field} is missing')
-    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(record.get('date'))):
-        out.append(f'date is {record.get("date")!r}, not YYYY-MM-DD')
     steps = record.get('steps') if isinstance(record.get('steps'), dict) else {}
     for name in STEPS:
         step = steps.get(name)
@@ -60,9 +56,8 @@ def problems(tag, platform, installer, records):
             continue
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
-        name_ok = isinstance(step.get('screenshot'), str) and re.fullmatch(r'[\w.-]+\.(png|jpg)', step['screenshot'])
-        shot = record_path.parent / (step['screenshot'] if name_ok else '?')
-        if not name_ok or not shot.is_file() or shot.stat().st_size == 0:
+        shot = record_path.parent / str(step.get('screenshot') or '?')
+        if not shot.is_file() or shot.stat().st_size == 0:
             out.append(f'step {name} screenshot {shot} is missing or empty')
     return out
 

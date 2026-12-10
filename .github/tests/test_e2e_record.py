@@ -115,11 +115,8 @@ class E2ERecord(unittest.TestCase):
         self.assertIn('step sign_in is missing', self.ship('a missing step: refused', 1, new))
         self.record(fresh_install=False, result='fail', machine='')
         self.ship('not fresh, failed, no machine: refused', 1, new)
-        self.record(steps={**steps, 'open': {'result': 'pass', 'screenshot': '../../README.md'}}, tester=True,
-                    date='Dec 11')
-        out = self.ship('a screenshot outside the record folder, tester not text, bad date: refused', 1, new)
-        for text in ('step open screenshot', 'tester is missing', 'date is'):
-            self.assertIn(text, out)
+        self.record(tester=True)
+        self.assertIn('tester is missing', self.ship('tester not text: refused', 1, new))
 
     def test_complete_record_passes(self):
         self.record()

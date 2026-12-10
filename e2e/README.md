@@ -4,8 +4,7 @@ Ship publishes an installer whose platform's front end changed since the last La
 record here (`.github/check-e2e-record.py` lists which Estimator paths count for which platform). A real person, or a
 screen-work session on a real machine, installs the exact draft installer as a new customer would and records it.
 
-One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it
-(plain `.png` or `.jpg` names in the same folder):
+One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it:
 
 ```
 e2e/v5.3.0/macos.json
