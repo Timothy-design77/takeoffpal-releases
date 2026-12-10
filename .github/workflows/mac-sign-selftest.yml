@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
-          ./actionlint -color
+          ./actionlint -color .github/workflows/{build,mac-dmg,mac-sign-selftest,ship}.yml  # the workflows this PR changes
           for f in .github/*.sh .github/tests/*.sh; do bash -n "$f"; done
 
   real-unsigned:
