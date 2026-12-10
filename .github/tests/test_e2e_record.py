@@ -1,5 +1,5 @@
 """Ship's fresh-install E2E record step (its bash from ship.yml, which runs check-e2e-record.py) on a real git range,
-with gh stubbed; Linux or macOS, no secrets.
+and publish's recheck of the draft against what check verified, with gh stubbed; Linux or macOS, no secrets.
 
   uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
 
@@ -23,7 +23,7 @@ STEP_NAME = 'Fresh-install E2E record - a front-end change needs a real person\'
 BODY = next(s for s in SHIP['jobs']['check']['steps'] if s.get('name') == STEP_NAME)['run']
 STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
 GH = '''#!/bin/sh
-case " $* " in *" view -R "*) echo "$FAKE_LATEST_BODY" ;; *) echo "Estimator $FAKE_NEW (r/app-release)" ;; esac
+case " $* " in *" view -R "*) echo "$FAKE_LATEST_BODY" ;; *) echo "Estimator $FAKE_DRAFT_NOTE (r/app-release)" ;; esac
 '''
 
 
@@ -35,6 +35,7 @@ class E2ERecord(unittest.TestCase):
         (self.root / 'bin/gh').write_text(GH)
         (self.root / 'bin/gh').chmod(0o755)
         (self.root / 'in').mkdir()
+        (self.root / 'verified').mkdir()
         self.installer = self.root / 'in/TakeoffPal-Mac-arm64.dmg'
         self.installer.write_bytes(b'the dmg being published')
         self.checkout = self.root / 'checkout'
@@ -79,11 +80,18 @@ class E2ERecord(unittest.TestCase):
         return folder
 
     def ship(self, label, expected, new, latest_body=None, runner_os='macOS'):
+        """new: the commit in the build's own build-manifest.json (None: no manifest). The draft's notes always claim
+        the last Latest's commit (no change), so only the manifest can show the range."""
         if latest_body is None:
             latest_body = f'Estimator {self.prev} (r/app-release)'
+        shutil.rmtree(self.root / 'gate', ignore_errors=True)
+        if new is not None:
+            build = self.root / 'gate/squashfs-root'
+            build.mkdir(parents=True)
+            (build / 'build-manifest.json').write_text(json.dumps({'source_commit': new, 'files': {}}))
         env = {**os.environ, 'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}', 'TAG': 'v5.3.0',
                'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root), 'PYTHON': sys.executable,
-               'INSTALLER': self.installer.name, 'GITHUB_REPOSITORY': 'o/r', 'FAKE_NEW': new,
+               'INSTALLER': self.installer.name, 'GITHUB_REPOSITORY': 'o/r', 'FAKE_DRAFT_NOTE': self.prev,
                'FAKE_LATEST_BODY': latest_body}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=self.checkout, env=env,
                                 capture_output=True, text=True)
@@ -93,8 +101,10 @@ class E2ERecord(unittest.TestCase):
         return out
 
     def test_1_mac_frontend_change_with_no_record_is_refused(self):
-        out = self.ship('macOS, frontend/ changed, no record: refused', 1, self.change('frontend/src/App.tsx'))
+        new = self.change('frontend/src/App.tsx')
+        out = self.ship('macOS, frontend/ changed (the notes say no change), no record: refused', 1, new)
         self.assertIn('no readable E2E record', out)
+        self.assertEqual((self.root / 'verified/commit').read_text().strip(), new)
 
     def test_record_falls_short(self):
         new = self.change('frontend/src/App.tsx')
@@ -149,17 +159,88 @@ class E2ERecord(unittest.TestCase):
         new = self.change('README.md')
         self.ship('last Latest names no commit: refused', 1, new, latest_body='Takeoff Pal 5.2.0')
         self.ship('last Latest commit not in the clone: refused', 1, new, latest_body=f'Estimator {"a" * 40}')
-        self.ship('draft names no commit: refused', 1, '')
+        self.ship('no build-manifest.json in the gate\'s unpack: refused', 1, None)
 
     def test_ship_runs_it_on_every_leg_before_publish(self):
         check = SHIP['jobs']['check']
         names = [s.get('name') for s in check['steps']]
         step = check['steps'][names.index(STEP_NAME)]
         self.assertNotIn('if', step)
-        self.assertLess(names.index('Estimator at combo/v5.2.0'), names.index(STEP_NAME))
-        self.assertLess(names.index(STEP_NAME), names.index('Release gate'))  # before any of the draft's code runs
+        upload = next(i for i, s in enumerate(check['steps']) if s.get('uses', '').startswith('actions/upload-artifact')
+                      and s['with']['name'].startswith('verified-'))
+        # after the gate reads the build's commit, recorded before the install test runs the draft's code
+        self.assertLess(names.index('Release gate'), names.index(STEP_NAME))
+        self.assertLess(names.index(STEP_NAME), upload)
+        self.assertLess(upload, names.index('Install, open, save and reopen'))
         self.assertEqual(len(check['strategy']['matrix']['include']), 3)
-        self.assertEqual(SHIP['jobs']['publish']['needs'], 'check')
+        publish = SHIP['jobs']['publish']
+        self.assertEqual(publish['needs'], 'check')
+        pnames = [s.get('name') for s in publish['steps']]
+        self.assertLess(pnames.index(RECHECK_NAME), pnames.index('Push the release tag and publish the draft as Latest'))
+
+
+RECHECK_NAME = 'The draft still holds the files and Estimator commit every check leg verified'
+RECHECK = next(s for s in SHIP['jobs']['publish']['steps'] if s.get('name') == RECHECK_NAME)['run']
+GH_PUBLISH = '''#!/bin/sh
+case "$2" in
+  view) echo "$FAKE_NOTES" ;;
+  download) while [ $# -gt 0 ]; do [ "$1" = -D ] && dir="$2"; shift; done; mkdir -p "$dir"; cp "$FAKE_DRAFT"/* "$dir" ;;
+esac
+'''
+
+
+@unittest.skipUnless(shutil.which('sha256sum'), 'publish runs on ubuntu, which has sha256sum')
+class PublishRecheck(unittest.TestCase):
+    COMMIT = 'c' * 40
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        (self.root / 'bin').mkdir()
+        (self.root / 'bin/gh').write_text(GH_PUBLISH)
+        (self.root / 'bin/gh').chmod(0o755)
+        self.draft = self.root / 'draft'
+        self.draft.mkdir()
+        legs = {'windows-latest': ['TakeoffPal-Setup.exe'], 'macos-15': ['TakeoffPal-Mac-arm64.dmg'],
+                'ubuntu-latest': ['TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz']}
+        for os_name, files in legs.items():  # what each check leg downloaded and recorded
+            leg = self.root / f'verified/verified-{os_name}'
+            leg.mkdir(parents=True)
+            sums = ''
+            for name in files + [f + '.sha256' for f in files if not f.endswith('.tar.gz')]:
+                (self.draft / name).write_bytes(name.encode())
+                sums += f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n'
+            (leg / 'sha256').write_text(sums, newline='\n')  # as check writes it on every leg, Windows included
+            (leg / 'commit').write_text(self.COMMIT + '\n', newline='\n')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def publish(self, label, expected, notes=None):
+        notes = f'Estimator {self.COMMIT} (r/app-release)' if notes is None else notes
+        env = {**os.environ, 'PATH': f'{self.root / "bin"}{os.pathsep}{os.environ["PATH"]}', 'TAG': 'v5.3.0',
+               'RUNNER_TEMP': str(self.root), 'GITHUB_REPOSITORY': 'o/r', 'FAKE_NOTES': notes,
+               'FAKE_DRAFT': str(self.draft)}
+        shutil.rmtree(self.root / 'again', ignore_errors=True)
+        result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', RECHECK], env=env, capture_output=True, text=True)
+        out = result.stdout + result.stderr
+        print(f'  {label}: exit {result.returncode}\n' + ''.join(f'    {line}\n' for line in out.splitlines()), flush=True)
+        self.assertEqual(result.returncode == 0, expected == 0, out)
+        return out
+
+    def test_1_installer_changed_after_check_is_refused(self):
+        self.publish('the draft as checked: published', 0)
+        self.publish('notes with no Estimator commit: published', 0, notes='Takeoff Pal 5.3.0')
+        (self.draft / 'TakeoffPal-Mac-arm64.dmg').write_bytes(b'another build')
+        out = self.publish('the DMG replaced after check: refused', 1)
+        self.assertIn('The draft changed after the check job verified it', out)
+
+    def test_commit_and_legs(self):
+        self.assertIn('notes name Estimator', self.publish('notes name another commit: refused', 1, notes=f'Estimator {"d" * 40}'))
+        (self.root / 'verified/verified-macos-15/commit').write_text('d' * 40 + '\n', newline='\n')
+        self.assertIn('did not all verify one', self.publish('legs verified different commits: refused', 1))
+        shutil.rmtree(self.root / 'verified/verified-macos-15')
+        self.publish('a leg missing: refused', 1)
 
 
 if __name__ == '__main__':
