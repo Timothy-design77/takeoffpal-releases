@@ -258,7 +258,7 @@ esac
 '''
 
 
-@unittest.skipUnless(shutil.which('sha256sum'), 'publish runs on ubuntu, which has sha256sum')
+@unittest.skipUnless(sys.platform == 'linux', 'publish runs on ubuntu (GNU sha256sum --strict)')
 class PublishRecheck(unittest.TestCase):
     COMMIT = 'c' * 40
 
