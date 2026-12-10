@@ -1,0 +1,79 @@
+name: Mac signing self-test
+# Proves .github/sign-and-notarize-mac.sh and Ship's Mac gate without any Apple secret: with Apple's tools stubbed the
+# signer skips signing cleanly when no secret is set, refuses a partial set, and signs, notarizes, staples and verifies
+# in the right order when all are set (and only with a certificate in TakeoffPal LLC's name). On a real macOS runner it
+# then makes a real unsigned DMG with no secrets, as an auto build does today, and runs Ship's Mac gate on it with
+# Apple's real tools. It never reads a secret and never touches a release.
+on:
+  pull_request:
+    paths:
+      - .github/sign-and-notarize-mac.sh
+      - .github/check-mac-dmg.sh
+      - .github/mac-manifest.py
+      - .github/macos-entitlements.plist
+      - .github/signing-policy.json
+      - .github/tests/**
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stubbed:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stubbed signing cases
+        run: bash .github/tests/mac-sign-selftest.sh
+      - name: Same cases under macOS's own bash 3.2
+        if: runner.os == 'macOS'
+        run: PATH="/bin:/usr/bin:$PATH" /bin/bash .github/tests/mac-sign-selftest.sh
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Ship's Mac gate with Apple's tools stubbed
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
+      - name: Workflow lint and shell syntax
+        if: runner.os == 'Linux'
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+          for f in .github/*.sh .github/tests/*.sh; do bash -n "$f"; done
+
+  real-unsigned:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: No secrets, real tools - an unsigned DMG and exit 0
+        run: |
+          set -euo pipefail
+          disk="$RUNNER_TEMP/disk" app="$RUNNER_TEMP/disk/TakeoffPal.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bundle/runtime/bin"
+          cp /usr/bin/true "$app/Contents/Resources/bundle/runtime/bin/python3"
+          printf '#!/bin/sh\nexit 0\n' > "$app/Contents/MacOS/TakeoffPal" && chmod +x "$app/Contents/MacOS/TakeoffPal"
+          env -u APPLE_DEVELOPER_ID_P12 -u APPLE_DEVELOPER_ID_P12_PASSWORD -u APPLE_API_KEY -u APPLE_API_KEY_ID \
+            -u APPLE_API_ISSUER bash .github/sign-and-notarize-mac.sh "$disk" "$RUNNER_TEMP/out.dmg" | tee "$RUNNER_TEMP/run.log"
+          grep -q 'The DMG is unsigned' "$RUNNER_TEMP/run.log"
+          hdiutil imageinfo "$RUNNER_TEMP/out.dmg" > /dev/null
+          if codesign -dv "$RUNNER_TEMP/out.dmg" 2> "$RUNNER_TEMP/cs.txt"; then
+            echo "::error::the no-secrets DMG is signed"; exit 1
+          fi
+          grep -q 'not signed at all' "$RUNNER_TEMP/cs.txt"
+          mkdir "$RUNNER_TEMP/m"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/out.dmg" > /dev/null
+          test -x "$RUNNER_TEMP/m/TakeoffPal.app/Contents/MacOS/TakeoffPal"
+          test "$(readlink "$RUNNER_TEMP/m/Applications")" = /Applications
+          hdiutil detach "$RUNNER_TEMP/m" > /dev/null
+          echo "unsigned path: OK"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Ship's Mac gate with Apple's real tools on that unsigned DMG
+        run: REAL_DMG="$RUNNER_TEMP/out.dmg" uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py ShipMacGate.test_real_unsigned_dmg
