@@ -59,7 +59,7 @@ case "$1" in
   # The image holds the app as it was when the DMG was made, not the live staging folder.
   create) : > "${!#}"; rm -rf "$STUB_LOG.image"; mkdir -p "$STUB_LOG.image"; cp -R "$FAKE_APP_SRC" "$STUB_LOG.image/" ;;
   attach) for ((i = 1; i <= $#; i++)); do
-      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}"; cp -R "$STUB_LOG.image/TakeoffPal.app" "${!j}/"; fi
+      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}"; cp -R "$STUB_LOG.image/Takeoff Pal.app" "${!j}/"; fi
     done ;;
 esac
 exit 0
@@ -74,7 +74,7 @@ macho() {  # macho <path> <filetype: 2 executable, 6 dylib>
   head -c 16 /dev/zero >> "$1"
 }
 make_app() {
-  local folder=$1 app="$1/TakeoffPal.app/Contents"
+  local folder=$1 app="$1/Takeoff Pal.app/Contents"
   rm -rf "$folder"
   mkdir -p "$app/MacOS"
   # shellcheck disable=SC2016  # the launcher text is written literally
@@ -108,7 +108,7 @@ run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code,
   export STUB_LOG="$case_dir/calls.log"
   : > "$STUB_LOG"
   local -a envs=(PATH="$stubs:$PATH" RUNNER_TEMP="$case_dir/tmp" STUB_LOG="$STUB_LOG" APPLE_POLICY="$policy"
-    FAKE_APP_SRC="$case_dir/disk/TakeoffPal.app"
+    FAKE_APP_SRC="$case_dir/disk/Takeoff Pal.app"
     FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" FAKE_NOTARY=Accepted
     FAKE_SPCTL="Notarized Developer ID")
   case $which in
@@ -159,7 +159,7 @@ signed="$(grep -c '^codesign --force --timestamp --options runtime --sign 012345
 [ "$signed" = 5 ] || { echo "  $signed of 4 Mach-O files plus the app signed with the runtime and entitlements"; ok=0; }
 grep -q 'library.txt' <<< "$log" && { echo "  a non-Mach-O file was signed"; ok=0; }
 grep -q 'MacOS/TakeoffPal$' <<< "$(grep '^codesign --force' <<< "$log")" && { echo "  the shell launcher was signed as Mach-O"; ok=0; }
-deep="$(line 'lib-dynload/_ssl.so')" shallow="$(line 'runtime/bin/python3')" appl="$(line_end " $root/all/disk/TakeoffPal.app")"
+deep="$(line 'lib-dynload/_ssl.so')" shallow="$(line 'runtime/bin/python3')" appl="$(line_end " $root/all/disk/Takeoff Pal.app")"
 create="$(line 'hdiutil create')" dmgsign="$(line_end "codesign --force --timestamp --sign 0123456789ABCDEF0123456789ABCDEF01234567 $root/all/out.dmg")"
 submit="$(line 'notarytool submit')" staple="$(line 'stapler staple')" validate="$(line 'stapler validate')"
 gate="$(line 'spctl -a -vvv -t open')" exec_gate="$(line 'spctl -a -vvv -t exec')"
@@ -209,18 +209,18 @@ echo
 # 9. The bundle's build-manifest.json follows signing: refreshed for exactly the signed files before sealing, and the
 #    app mounted from the final DMG matches it (what Estimator's release gate checks).
 run manifest all
-bundle="$root/manifest/disk/TakeoffPal.app/Contents/Resources/bundle"
+bundle="$root/manifest/disk/Takeoff Pal.app/Contents/Resources/bundle"
 if [ "$code" = 0 ] && python3 "$here/../mac-manifest.py" check "$bundle" > /dev/null && grep -q 'refreshed 4 signed files' <<< "$out" \
     && grep -qa 'SIGNATURE' "$bundle/runtime/bin/python3"; then
   pass "build-manifest.json refreshed for the 4 signed files; the final app matches it"
 else fail "manifest refresh (code=$code)"; fi
 # 10. A pristine bundle that differs from its manifest is refused before anything is signed.
 make_app "$root/tampered2/disk"
-printf 'x' >> "$root/tampered2/disk/TakeoffPal.app/Contents/Resources/bundle/library.txt"
+printf 'x' >> "$root/tampered2/disk/Takeoff Pal.app/Contents/Resources/bundle/library.txt"
 mkdir -p "$root/tampered2/tmp"
 code=0
 out="$(env PATH="$stubs:$PATH" RUNNER_TEMP="$root/tampered2/tmp" STUB_LOG="$root/tampered2.log" APPLE_POLICY="$policy" \
-  FAKE_APP_SRC="$root/tampered2/disk/TakeoffPal.app" FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" \
+  FAKE_APP_SRC="$root/tampered2/disk/Takeoff Pal.app" FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" \
   FAKE_NOTARY=Accepted FAKE_SPCTL="Notarized Developer ID" APPLE_DEVELOPER_ID_P12="$(printf p12 | base64)" \
   APPLE_DEVELOPER_ID_P12_PASSWORD=pw APPLE_API_KEY=k APPLE_API_KEY_ID=KEYID12345 APPLE_API_ISSUER=i \
   bash "$script" "$root/tampered2/disk" "$root/tampered2/out.dmg" 2>&1)" || code=$?
@@ -228,7 +228,7 @@ if [ "$code" != 0 ] && grep -q 'pristine bundle differs' <<< "$out" && ! grep -q
   pass "pristine bundle not matching its manifest: refused before signing"
 else fail "pristine mismatch (code=$code)"; fi
 # 11. Signing that changes anything besides the signed Mach-O files is refused before the app is sealed.
-run sidechange all FAKE_ALSO_CHANGE="$root/sidechange/disk/TakeoffPal.app/Contents/Resources/bundle/library.txt"
+run sidechange all FAKE_ALSO_CHANGE="$root/sidechange/disk/Takeoff Pal.app/Contents/Resources/bundle/library.txt"
 if [ "$code" != 0 ] && grep -q 'should not have changed' <<< "$out"; then
   pass "an unexpected file change during signing: refused"
 else fail "unexpected change (code=$code)"; fi

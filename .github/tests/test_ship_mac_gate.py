@@ -44,8 +44,8 @@ echo "The validate action worked!"
     'hdiutil': '''#!/bin/sh
 while [ $# -gt 0 ]; do
   if [ "$1" = -mountpoint ]; then
-    mkdir -p "$2/TakeoffPal.app/Contents/Resources/bundle"
-    echo '{"files": {}}' > "$2/TakeoffPal.app/Contents/Resources/bundle/build-manifest.json"
+    mkdir -p "$2/Takeoff Pal.app/Contents/Resources/bundle"
+    echo '{"files": {}}' > "$2/Takeoff Pal.app/Contents/Resources/bundle/build-manifest.json"
   fi
   shift
 done
