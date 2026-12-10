@@ -2,6 +2,8 @@ name: Install test
 # INSTALL-TEST.md on fresh GitHub-hosted Windows, Linux and Mac users: each installer from the public link (or, to try
 # a release before it is approved, from that release by its tag). TakeoffPal is locked until the TAKEOFFPAL_BETA_KEY
 # secret is entered: expect open proves that key opens it; expect locked proves that key is refused and the gate holds.
+# Mac and Linux run Ship's own-window proofs (.github/own-window/), which need the key to open: under expect locked only
+# the Windows job tests (the same app code and license server answer on every system).
 on:
   workflow_dispatch:
     inputs:
@@ -32,6 +34,7 @@ jobs:
     env:
       INSTALLER: ${{ matrix.installer }}
       TAKEOFFPAL_EXPECT: ${{ inputs.expect }}
+      TAG: ${{ inputs.tag }}
     defaults:
       run:
         shell: bash
@@ -39,13 +42,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false  # the installer under test runs here; it must find no token
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '24.19.0'
       - name: Download the installer
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/in"
           if [ -n "$TAG" ]; then
@@ -60,18 +59,37 @@ jobs:
         env:
           TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
         run: ./.github/install-test.ps1 -Setup "$env:RUNNER_TEMP\in\TakeoffPal-Setup.exe"
-      - name: Install, enter the key, open, save and reopen
-        if: runner.os != 'Windows'
+      - uses: actions/setup-python@v5  # the Mac driver's Python: the runner lets it use accessibility
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      # The step Ship runs (ship.yml): installed as an estimator installs it, then driven through its own window.
+      - name: Install, open in its own window, save and reopen
+        if: runner.os != 'Windows' && inputs.expect == 'open'
         env:
           TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
+          PYTHONIOENCODING: utf-8
         run: |
-          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
-          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs" \
-            node .github/check_unix_beta.mjs --artifact "$RUNNER_TEMP/in/$INSTALLER" --output "$RUNNER_TEMP/proof"
+          set -euo pipefail
+          cd .github/own-window
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb xdotool scrot libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+              libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libnss3 libegl1 > /dev/null
+            Xvfb :99 -screen 0 1920x1080x24 & export DISPLAY=:99; sleep 3
+            python3 linux.py "$RUNNER_TEMP/proof" "$RUNNER_TEMP/in/$INSTALLER"
+          else
+            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
+            app=$(find "$RUNNER_TEMP/m" -maxdepth 1 -name '*.app' | head -n 1)
+            ditto "$app" "/Applications/Takeoff Pal.app"; hdiutil detach "$RUNNER_TEMP/m"
+            python -m pip install -q pyobjc-framework-ApplicationServices==11.1 pyobjc-framework-Quartz==11.1
+            python mac.py "$RUNNER_TEMP/proof"
+          fi
       # Release check: installed from the public download, the app is found by name in the system's app launcher (with
-      # its icon) and opens from there. Linux: the launcher entry the first start writes; Mac: /Applications, found by
-      # LaunchServices by name; Windows: the Start menu and Desktop shortcuts.
+      # its icon) and opens from there. Linux: the launcher entry the first start wrote (the step above), opened on that
+      # step's display; Mac: /Applications, found by LaunchServices by name; Windows: the Start menu and Desktop shortcuts.
       - name: Found by name in the app launcher and opens
+        if: runner.os == 'Windows' || inputs.expect == 'open'
         shell: bash
         run: |
           set -eux
@@ -80,20 +98,18 @@ jobs:
           case "$RUNNER_OS" in
           Linux)
             app="$HOME/Applications/TakeoffPal-Linux-x86_64.AppImage"; mkdir -p "$(dirname "$app")"
-            cp "$RUNNER_TEMP/in/$INSTALLER" "$app"; chmod 755 "$app"
-            # the install check's own ready signal: the app hands its window address to $BROWSER once it is ready
-            printf '#!/bin/sh\necho "$1" > "%s/opened-url"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/browser.sh"
-            chmod 755 "$RUNNER_TEMP/browser.sh"; export BROWSER="$RUNNER_TEMP/browser.sh %s"
-            "$app" --no-browser --port 0 --session-file "$RUNNER_TEMP/first.json" & first=$!
+            cp "$RUNNER_TEMP/in/$INSTALLER" "$app"; chmod 755 "$app"  # back where the entry's link points
             entry="$HOME/.local/share/applications/takeoffpal.desktop"
-            for _ in $(seq 1 60); do [ -s "$entry" ] && break; sleep 2; done
-            kill "$first" || true; wait "$first" || true
             cat "$entry"; grep -qx 'Name=Takeoff Pal' "$entry"; grep -qx 'Icon=takeoffpal' "$entry"
             test -s "$HOME/.local/share/icons/hicolor/scalable/apps/takeoffpal.svg"
             sudo apt-get install -y -qq libglib2.0-bin > /dev/null
+            # the app window's title is the name plus invisible marks; "Takeoff Pal could not start" is not it
+            export DISPLAY=:99
+            shown() { xdotool search --onlyvisible --name 'Takeoff Pal' getwindowname %@ | LC_ALL=C grep -x 'Takeoff Pal[^ -~]*'; }
+            if shown; then echo "::error::a Takeoff Pal window is left from the step above"; exit 1; fi
             gio launch "$entry"
-            for _ in $(seq 1 90); do [ -s "$RUNNER_TEMP/opened-url" ] && break; sleep 2; done
-            grep -q '^http://127.0.0.1:' "$RUNNER_TEMP/opened-url"  # opened from its launcher entry, window handed over
+            for _ in $(seq 1 90); do shown && break; sleep 2; done
+            shown  # opened from its launcher entry: its own window shows
             pkill -f TakeoffPal || true; cp "$entry" "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
           macOS)
             hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
@@ -127,7 +143,8 @@ jobs:
         with:
           name: proof-${{ matrix.os }}
           path: |
-            ${{ runner.temp }}/proof/*.png
+            ${{ runner.temp }}/proof/*.jpg
+            ${{ runner.temp }}/proof/*.md
             ${{ runner.temp }}/proof/*.log
             ${{ runner.temp }}/proof/*.json
             ${{ runner.temp }}/proof/*.txt
