@@ -14,11 +14,17 @@ if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Write-Error "$leaf is 
 foreach ($name in 'ES_USERNAME', 'ES_PASSWORD', 'ES_CREDENTIAL_ID', 'ES_TOTP_SECRET', 'CODESIGNTOOL_DIR', 'CODESIGNTOOL_JAVA') {
     if (-not [Environment]::GetEnvironmentVariable($name)) { Write-Error "missing $name"; exit 1 }
 }
+# CodeSignTool picks the file type by extension, and NSIS hands the hook an nst*.tmp: sign a .exe copy, then put it back.
+$target = $path
+if ([IO.Path]::GetExtension($path) -ne '.exe') {
+    $target = Join-Path ([IO.Path]::GetTempPath()) "$([guid]::NewGuid()).exe"
+    Copy-Item -LiteralPath $path -Destination $target
+}
 $jar = Join-Path $env:CODESIGNTOOL_DIR 'jar/code_sign_tool-1.3.2.jar'
 Push-Location $env:CODESIGNTOOL_DIR  # CodeSignTool reads conf/code_sign_tool.properties from the working folder
 try {
     $output = @(& $env:CODESIGNTOOL_JAVA -jar $jar sign "-credential_id=$env:ES_CREDENTIAL_ID" "-username=$env:ES_USERNAME" `
-        "-password=$env:ES_PASSWORD" "-totp_secret=$env:ES_TOTP_SECRET" "-input_file_path=$path" -override 2>&1 |
+        "-password=$env:ES_PASSWORD" "-totp_secret=$env:ES_TOTP_SECRET" "-input_file_path=$target" -override 2>&1 |
         ForEach-Object { "$_" })
     $code = $LASTEXITCODE
 } finally {
@@ -31,5 +37,7 @@ if ($code -ne 0 -or -not $succeeded -or $errored) {
     exit 1
 }
 Write-Host "eSigner signed $leaf"
-& (Join-Path $PSScriptRoot 'check-signature.ps1') $path
-exit $LASTEXITCODE
+& (Join-Path $PSScriptRoot 'check-signature.ps1') $target
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($target -ne $path) { Move-Item -LiteralPath $target -Destination $path -Force }
+exit 0

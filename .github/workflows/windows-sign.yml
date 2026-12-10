@@ -3,14 +3,16 @@ name: Windows sign
 # it back on the same draft. Start it by hand after Build, before the draft gets its public tag and Ship; it never
 # publishes. Build never calls it, so automatic builds never wait on the signing environment and stay unsigned.
 # - Only the approved build: the draft's Setup.exe must have the SHA-256 given at dispatch. Its build is unpacked and
-#   wrapped again by Estimator's own ship/windows at the draft's commit with the pinned NSIS 3.11 that Build uses, so the
-#   uninstaller NSIS writes is signed too; the signed Setup.exe must unpack to exactly the same files.
+#   wrapped again by Estimator's Estimator.nsi at the draft's commit (only the reviewed one pinned below) with the pinned
+#   NSIS 3.11 that Build uses, so the uninstaller NSIS writes is signed too; the signed Setup.exe must unpack to exactly
+#   the same files. Estimator.nsi reaches the sign job encrypted to Build's hand-off key (a run's artifacts are public).
 # - The source job holds no signing credential (ship environment, for Estimator's read key only). The sign job runs in
 #   the `signing` environment (main only; Tim approves each run), which holds the four ES_* secrets; only the step that
 #   signs sees them, and the GitHub token only the steps that download or upload. CodeSignTool is pinned by SHA-256 and
 #   its output never reaches the log. Every signature must be valid, timestamped and the LLC's (check-signature.ps1).
 # - No ES_* secret set: the run succeeds and the unsigned Setup.exe stays. Some but not all: the run fails.
-# - Nothing on the draft changes until the last step, which first checks the draft still holds the approved Setup.exe.
+# - Nothing on the draft changes until the last step, which checks the draft still holds the approved Setup.exe before
+#   it uploads and the signed one after. Ship publishes only the bytes its own checks verified.
 #   After it the draft holds a new SHA-256, so a rerun refuses; to sign again, dispatch with the draft's current one.
 #   Ship's own checks (Setup.exe against its .sha256, this gate) catch an upload cut off halfway.
 run-name: Windows sign ${{ inputs.tag }} Setup ${{ inputs.setup_sha256 }}
@@ -32,6 +34,10 @@ concurrency: ship  # never while Ship checks or publishes a draft
 env:
   TAG: ${{ inputs.tag }}
   SETUP_SHA256: ${{ inputs.setup_sha256 }}
+  # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) that this file was reviewed with. It compiles in
+  # the step holding the eSigner secrets, so only this reviewed script may run there: a change in Estimator needs a
+  # reviewed change of this pin. Its includes come from the pinned NSIS zip.
+  ESTIMATOR_NSI_SHA256: 391a2bef52c6166140c83b8eee5c11bd6a8db1edc1931480dd2fdab0b1b75375
 
 jobs:
   source:
@@ -42,6 +48,7 @@ jobs:
       contents: write  # only to read the draft release
     outputs:
       commit: ${{ steps.estimator.outputs.commit }}
+      version: ${{ steps.estimator.outputs.version }}
     steps:
       - name: The draft holds the approved Setup.exe
         env:
@@ -52,7 +59,7 @@ jobs:
           echo "$SETUP_SHA256" | grep -qxE '[0-9a-f]{64}' || { echo "::error::setup_sha256 must be 64 lowercase hex digits"; exit 1; }
           digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | .assets[] | select(.name == "TakeoffPal-Setup.exe") | .digest')"
           [ "$digest" = "sha256:$SETUP_SHA256" ] || { echo "::error::The draft's Setup.exe is '$digest', not the approved $SETUP_SHA256"; exit 1; }
-      - name: Estimator's ship/windows and version at the draft's commit, which must be on r/app-release
+      - name: Estimator.nsi and the version at the draft's commit, which must be on r/app-release
         id: estimator
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -65,17 +72,42 @@ jobs:
           cd "$RUNNER_TEMP/estimator"
           commit="$(git rev-parse --verify --quiet "${TAG#build-}^{commit}")" || { echo "::error::Estimator has no single commit ${TAG#build-}"; exit 1; }
           git merge-base --is-ancestor "$commit" HEAD || { echo "::error::$commit is not on r/app-release"; exit 1; }
-          mkdir "$RUNNER_TEMP/nsis"
-          git archive "$commit" ship/windows | tar -x -C "$RUNNER_TEMP/nsis" --strip-components=2
-          test -f "$RUNNER_TEMP/nsis/Estimator.nsi"
-          git show "$commit:pyproject.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' > "$RUNNER_TEMP/nsis/VERSION"
-          test -s "$RUNNER_TEMP/nsis/VERSION"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          git show "$commit:ship/windows/Estimator.nsi" > "$RUNNER_TEMP/Estimator.nsi"
+          echo "$ESTIMATOR_NSI_SHA256  $RUNNER_TEMP/Estimator.nsi" | sha256sum -c --quiet || {
+            echo "::error::Estimator.nsi at $commit is not the reviewed one pinned here (ESTIMATOR_NSI_SHA256)"; exit 1; }
+          version="$(git show "$commit:pyproject.toml" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+          [ -n "$version" ]
+          { echo "commit=$commit"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+      - name: Encrypt Estimator.nsi for the sign job (a run's artifacts are public; Build's hand-off key, as Build does)
+        env:
+          HANDOFF_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA0PqK1QX3ROdNYM1If1MI
+            95j8bNyR1ytSVsMU6jNgGxq9xsRYg1hENK52J0XS5qw9CCR25dXBicRivgh5UZkN
+            gL7xqxO+TQZUuf7jIRvaOHEI1wOwyWZZw1M28AQGL14Jc1JXWtCrs8G42gCwqiiU
+            A4af3WXsbyTbtDbUH/j50y9L7YvD3Yd2ipNiyg4W/FKbyDeAnuJpMGz8u7pLoB4K
+            x6HjK93KGbtvWfeSlMSJcN2TW/I412CWuzlbn9bPhrAkWOIaqRF2Wm2HCAeuC7Y0
+            fIOnj12EVuPXMiGNEXKpbM6dOciUcZ9lOntqy25rMdGzOWWUy5XoQnZ9mriJ7qwP
+            9f9C7Cs4SLrHbhH0cWzg2a7wtOxFeey85yzuXbzoVxG+miECfycP+nhVBgIp4oos
+            Ca+yktFegjksJrcSY5ebn4bNBWjK6jilrforzwDLBeteFG2pQVcA22rJOaD7ou2+
+            QsPEjc+x4LUXaK2Kn6sHHMOKz5q6dWwAEadGnJpDUZvdrTWZr05sMajvcofZVSBF
+            DH/wiBwpWwZ2gHJtqxbW5HHMFUPo/gxWG0BUIs928gPFPdLpQFU7xs8zubEUUPR0
+            zsrmFMfYEIZRKKg8k2v+0z8ZUNsWDhUtFOJ4/dCUg7sqnjX84SnI1cHggWFPrQdn
+            SFOck5pfpwpdgfN81Id39DMCAwEAAQ==
+            -----END PUBLIC KEY-----
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/handoff" && cd "$RUNNER_TEMP"
+          printf '%s\n' "$HANDOFF_PUBLIC_KEY" > handoff.pem
+          openssl rand -hex 32 | tr -d '\r\n' > key  # no line end, as Build
+          openssl pkeyutl -encrypt -pubin -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key -out handoff/key
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:key -in Estimator.nsi -out handoff/Estimator.nsi
+          rm key Estimator.nsi
       - uses: actions/upload-artifact@v4
         with:
-          name: estimator-ship-windows
-          path: ${{ runner.temp }}/nsis
-          retention-days: 1
+          name: estimator-nsi
+          path: ${{ runner.temp }}/handoff
+          compression-level: 0  # ciphertext does not compress
 
   sign:
     needs: source
@@ -86,6 +118,7 @@ jobs:
       contents: write  # to replace Setup.exe on the draft
     env:
       COMMIT: ${{ needs.source.outputs.commit }}
+      VERSION: ${{ needs.source.outputs.version }}
     defaults:
       run:
         shell: pwsh
@@ -108,8 +141,21 @@ jobs:
       - uses: actions/download-artifact@v4
         if: steps.ready.outputs.sign == 'true'
         with:
-          name: estimator-ship-windows
-          path: ${{ runner.temp }}/nsis
+          name: estimator-nsi
+          path: ${{ runner.temp }}/handoff
+      - name: Decrypt Estimator.nsi; it must be the pinned, reviewed script
+        if: steps.ready.outputs.sign == 'true'
+        shell: bash
+        env:
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this step reads it
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/handoff" && mkdir ../nsis
+          printf '%s\n' "$HANDOFF_KEY" > handoff.pem  # Git Bash's openssl is a Windows program: no <(...) here
+          k="$(openssl pkeyutl -decrypt -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key)"
+          rm handoff.pem
+          k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in Estimator.nsi -out ../nsis/Estimator.nsi
+          echo "$ESTIMATOR_NSI_SHA256  ../nsis/Estimator.nsi" | sha256sum -c --quiet
       - name: Download the approved Setup.exe and unpack its build
         if: steps.ready.outputs.sign == 'true'
         env:
@@ -158,15 +204,16 @@ jobs:
           $nsis = "$env:RUNNER_TEMP\nsis"
           $out = "$env:RUNNER_TEMP\out"
           New-Item -ItemType Directory $out | Out-Null
-          $version = (Get-Content -Raw -LiteralPath "$nsis\VERSION").Trim()
+          # The two helper scripts Setup packs come from the approved installer itself (the file check below compares them).
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\unpacked\PLUGINSDIR\setup_install.ps1", "$env:RUNNER_TEMP\unpacked\uninstall.ps1" -Destination $nsis
           $hook = "$env:GITHUB_WORKSPACE\.github\windows\esigner-sign.ps1"
           # One line added to Estimator's script: NSIS hands each uninstaller it writes to the hook and stops unless it exits 0.
           Add-Content -LiteralPath "$nsis\Estimator.nsi" -Value "`r`n!uninstfinalize 'pwsh -NoProfile -NonInteractive -File `"$hook`" `"%1`"' = 0"
           Push-Location $nsis
-          & $env:MAKENSIS /V2 /DTESTER "/DBUILD=$env:BUILD" "/DVERSION=$version" "/DOUTDIR=$out" Estimator.nsi
+          & $env:MAKENSIS /V2 /DTESTER "/DBUILD=$env:BUILD" "/DVERSION=$env:VERSION" "/DOUTDIR=$out" Estimator.nsi
           if ($LASTEXITCODE) { exit 1 }
           Pop-Location
-          Move-Item -LiteralPath "$out\Estimator-Setup-$version.exe" -Destination "$out\TakeoffPal-Setup.exe"
+          Move-Item -LiteralPath "$out\Estimator-Setup-$env:VERSION.exe" -Destination "$out\TakeoffPal-Setup.exe"
           & "$env:GITHUB_WORKSPACE\.github\windows\esigner-sign.ps1" "$out\TakeoffPal-Setup.exe"
           exit $LASTEXITCODE
       - name: The signed Setup.exe holds exactly the approved files
@@ -195,4 +242,8 @@ jobs:
           if ($digest -ne "sha256:$env:SETUP_SHA256") { Write-Error "The draft changed while signing (Setup.exe is now '$digest')"; exit 1 }
           gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$out\TakeoffPal-Setup.exe" "$out\TakeoffPal-Setup.exe.sha256"
           if ($LASTEXITCODE) { exit 1 }
+          # gh resolves the release again to upload: confirm the draft now holds exactly these bytes.
+          $draft = gh release view $env:TAG -R $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
+          $digest = if ($draft.isDraft) { ($draft.assets | Where-Object name -eq 'TakeoffPal-Setup.exe').digest }
+          if ($digest -ne "sha256:$sha") { Write-Error "After the upload the draft's Setup.exe is '$digest', not the signed $sha"; exit 1 }
           "Signed TakeoffPal-Setup.exe $sha is on draft $env:TAG" >> $env:GITHUB_STEP_SUMMARY

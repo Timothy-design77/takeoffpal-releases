@@ -41,7 +41,8 @@ function Get-AuthenticodeSignature {
     $status = $env:FAKE_STATUS
     $stamp = if ($env:FAKE_STAMPED -eq '1') { [pscustomobject]@{ Subject = 'CN=Timestamper' } } else { $null }
     [pscustomobject]@{ Status = $status; TimeStamperCertificate = $stamp
-        SignerCertificate = [pscustomobject]@{ Subject = $env:FAKE_SUBJECT; Issuer = 'CN=Fixture CA' } }
+        SignerCertificate = [pscustomobject]@{ Subject = $env:FAKE_SUBJECT; Issuer = 'CN=Fixture CA'
+            SubjectName = [Security.Cryptography.X509Certificates.X500DistinguishedName]::new($env:FAKE_SUBJECT) } }
 }
 '''
 
@@ -145,6 +146,10 @@ class Fixtures(Base):
         self.gate('optional, signed by someone else: refused', 1, 'optional', self.signed, stub)
         self.env['FAKE_SUBJECT'] = 'CN=TakeoffPal LLC Holdings, O=TakeoffPal LLC'
         self.gate('CN only starts with the name: refused', 1, 'optional', self.signed, stub)
+        self.env['FAKE_SUBJECT'] = 'O="Example Company, CN=TakeoffPal LLC, Division", CN=Example Company'
+        self.gate('the name quoted inside another attribute: refused', 1, 'optional', self.signed, stub)
+        self.env['FAKE_SUBJECT'] = 'O=TakeoffPal LLC, C=US'
+        self.gate('no CN at all: refused', 1, 'optional', self.signed, stub)
         self.env['FAKE_SUBJECT'] = 'CN=TakeoffPal LLC, O=TakeoffPal LLC'
         self.env['FAKE_STAMPED'] = '0'
         self.gate('no timestamp: refused', 1, 'optional', self.signed, stub)
@@ -163,6 +168,8 @@ class Fixtures(Base):
 printf '%s\\n' "$@" > "$FAKE_JAVA_ARGS"; pwd > "$FAKE_JAVA_CWD"
 echo "user=$ES_USERNAME pw=$ES_PASSWORD totp=$ES_TOTP_SECRET cred=$ES_CREDENTIAL_ID" >&2
 echo "pw-part=$(printf '%s' "$ES_PASSWORD" | cut -c3-12) totp-reversed=$(printf '%s' "$ES_TOTP_SECRET" | rev)"
+for a; do case "$a" in -input_file_path=*) f="${{a#-input_file_path=}}" ;; esac; done
+case "$f" in *.exe) printf ' +signature' >> "$f" ;; *) echo 'Error: unsupported file type'; exit 0 ;; esac  # as 1.3.2 does
 echo '{text}'
 exit {code}
 ''')
@@ -175,9 +182,9 @@ exit {code}
                         FAKE_JAVA_ARGS=str(self.root / 'java-args'), FAKE_JAVA_CWD=str(self.root / 'java-cwd'))
         return tool
 
-    def esigner(self, label, expected):
+    def esigner(self, label, expected, target=None):
         script = self.root / 'esigner.ps1'
-        script.write_text(STUB + f'& "{REPO}/.github/windows/esigner-sign.ps1" "{self.signed}"\nexit $LASTEXITCODE\n')
+        script.write_text(STUB + f'& "{REPO}/.github/windows/esigner-sign.ps1" "{target or self.signed}"\nexit $LASTEXITCODE\n')
         result = self.run_child(label, [PWSH, '-NoProfile', '-File', str(script)], expected)
         log = result.stdout + result.stderr
         for value in ('fixture-user-42', 'fixture-password-9876543210', 'xture-pass', 'fixture-credential-0001',
@@ -193,6 +200,14 @@ exit {code}
         self.assertIn(f'-input_file_path={self.signed}', args)
         self.assertIn('-override', args)
         self.assertEqual((self.root / 'java-cwd').read_text().strip(), str(tool))
+        self.assertEqual(self.signed.read_bytes(), b'fixture +signature')
+        # NSIS hands the uninstaller hook an nst*.tmp: CodeSignTool gets a .exe copy, the signed bytes go back.
+        uninstaller = self.root / 'nst1A2B.tmp'
+        uninstaller.write_bytes(b'uninstaller')
+        self.esigner('the uninstaller hook\'s .tmp file is signed through a .exe copy', 0, uninstaller)
+        signed_path = next(a for a in (self.root / 'java-args').read_text().splitlines() if a.startswith('-input_file_path='))
+        self.assertTrue(signed_path.endswith('.exe'), signed_path)
+        self.assertEqual(uninstaller.read_bytes(), b'uninstaller +signature')
         self.fake_java(text='Error: invalid credentials')
         self.esigner('exit 0 with an error line: failure, output withheld', 1)
         self.fake_java(text='Done')
