@@ -6,6 +6,8 @@ name: Ship
 # environment's deploy key create tags) and publish the draft as Latest (published releases are immutable).
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
+# Setup.exe signed (windows-sign.yml) must be the LLC's, valid and timestamped; unsigned ships only while signing-policy.json
+# says windows "optional".
 on:
   workflow_dispatch:
     inputs:
@@ -99,6 +101,19 @@ jobs:
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
+      - name: Windows gate - signing-policy.json and Setup.exe decide; a signed Setup.exe must be the LLC's, valid and timestamped
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rule = (Get-Content -Raw -LiteralPath .github/signing-policy.json | ConvertFrom-Json).windows
+          if ($rule -cnotin 'required', 'optional') { Write-Error "signing-policy.json windows is '$rule'"; exit 1 }
+          $setup = "$env:RUNNER_TEMP\in\TakeoffPal-Setup.exe"
+          if ($rule -eq 'optional' -and (Get-AuthenticodeSignature -LiteralPath $setup).Status -eq 'NotSigned') {
+            Write-Host 'Unsigned Setup.exe allowed: signing-policy.json windows is optional'
+            exit 0
+          }
+          & ./.github/windows/check-signature.ps1 $setup
+          exit $LASTEXITCODE
       - name: The Linux .tar.gz holds exactly this AppImage, executable
         if: runner.os == 'Linux'
         run: |

@@ -1,0 +1,42 @@
+name: Windows signing self-test
+# Proves windows-sign.yml, .github/windows/*.ps1 and Ship's Windows gate without any signing secret (see
+# .github/tests/test_windows_sign.py): stubbed on Linux, then with real Authenticode signatures on a throwaway Windows
+# runner. It never reads a secret and never touches a release.
+on:
+  pull_request:
+    paths:
+      - .github/windows/**
+      - .github/signing-policy.json
+      - .github/tests/test_windows_sign.py
+      - .github/workflows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: NSIS for the uninstaller-hook case (pwsh is on the image)
+        run: sudo apt-get install -y -q nsis > /dev/null && makensis -VERSION && pwsh -Version
+      - name: Fixtures
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_windows_sign.py
+
+  real-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Real signatures (trusts a test certificate on this throwaway runner only)
+        env:
+          REAL_WINDOWS: '1'
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_windows_sign.py
