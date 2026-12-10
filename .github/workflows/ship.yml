@@ -4,7 +4,8 @@ name: Ship
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
 # built-in library, save a job and reopen it. An installer whose platform's front end changed since the last Latest also
 # needs a passing record of a real person's fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag ruleset lets only the ship
-# environment's deploy key create tags) and publish the draft as Latest (published releases are immutable).
+# environment's deploy key create tags) and publish the draft as Latest (published releases are immutable), once a fresh
+# download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
 # Setup.exe signed (windows-sign.yml) must be the LLC's, valid and timestamped; unsigned ships only while signing-policy.json
@@ -66,6 +67,14 @@ jobs:
           fi
           cd "$RUNNER_TEMP/in"
           "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
+          mkdir "$RUNNER_TEMP/verified"  # the files this leg checks, for publish to find again (sha256sum -c format), and the last Latest's Estimator
+          # commit from its tag, which publish writes and the tag ruleset keeps (none: every path counts as touched)
+          "$PYTHON" -I -c "import glob, hashlib, os, sys; open(sys.argv[1] + '/verified/sha256', 'w', newline='\n').writelines(hashlib.sha256(open(p, 'rb').read()).hexdigest() + '  ' + os.path.basename(p) + '\n' for d in ('in', 'tgz') for p in glob.glob(f'{sys.argv[1]}/{d}/*'))" "$RUNNER_TEMP"
+          cd "$GITHUB_WORKSPACE"
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)"
+          if [ -n "$latest" ] && git fetch -q --depth=1 origin "refs/tags/$latest:refs/tags/$latest" && [ "$(git cat-file -t "refs/tags/$latest")" = tag ]; then
+            git cat-file -p "refs/tags/$latest" | sed -n 's/^Estimator \([0-9a-f]\{40\}\)$/\1/p' | head -n 1 > "$RUNNER_TEMP/prev"
+          fi
 
       - name: Mac gate - signing-policy.json and the DMG decide; a signed DMG must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
@@ -94,26 +103,30 @@ jobs:
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git clone -q --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
-      - name: Fresh-install E2E record - a front-end change needs a real person's passing record for this platform
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |  # Estimator commits from the notes ("Estimator <commit>"); an unknown range counts as every path touched
-          commit() {
-            gh release view "$@" -R "$GITHUB_REPOSITORY" --json body --jq .body | grep -oE 'Estimator [0-9a-f]{40}' | head -n 1 | cut -c11- || true
-          }
-          new="$(commit "$TAG")" prev="$(commit)"
-          changed() { git -C "$RUNNER_TEMP/estimator" -c core.quotePath=false diff --no-renames --name-only "$@"; }
-          if [ -z "$new" ] || [ -z "$prev" ] || ! changed "$prev" "$new" > "$RUNNER_TEMP/changed.txt"; then
-            echo ALL > "$RUNNER_TEMP/changed.txt"
-          fi
-          echo "Estimator ${prev:-unknown} to ${new:-unknown}: $(wc -l < "$RUNNER_TEMP/changed.txt") paths"
-          case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
-          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" e2e
       - name: Release gate
         run: |
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
+      - name: Fresh-install E2E record - a front-end change needs a real person's passing record for this platform
+        run: |  # this build's commit from its own build-manifest.json (the gate's unpack); the last Latest's from its tag
+          # shellcheck disable=SC2016 # $PLUGINSDIR is a literal folder name in the Windows unpack
+          new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
+          echo "$new" > "$RUNNER_TEMP/verified/commit"
+          prev="$(cat "$RUNNER_TEMP/prev" 2> /dev/null || true)"
+          changed() { git -C "$RUNNER_TEMP/estimator" -c core.quotePath=false diff --no-renames --name-only "$@"; }
+          if [ -z "$prev" ] || ! changed "$prev" "$new" > "$RUNNER_TEMP/changed.txt"; then  # unknown range: every path
+            echo ALL > "$RUNNER_TEMP/changed.txt"
+          fi
+          echo "Estimator ${prev:-unknown} to $new: $(wc -l < "$RUNNER_TEMP/changed.txt") paths"
+          case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
+          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" e2e
+      - uses: actions/upload-artifact@v4  # before the install test runs the draft's code; publish needs all 3 commits equal
+        with:
+          name: verified-${{ matrix.os }}
+          path: ${{ runner.temp }}/verified/
+          overwrite: true  # a re-run leg replaces its own record
+          retention-days: 7
       - name: Windows gate - signing-policy.json and Setup.exe decide; a signed Setup.exe must be the LLC's, valid and timestamped
         if: runner.os == 'Windows'
         shell: pwsh
@@ -199,6 +212,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-*
+          path: ${{ runner.temp }}/verified
+      - name: The draft still holds the files and Estimator commit every check leg verified
+        run: |
+          legs=("$RUNNER_TEMP"/verified/verified-*)
+          commit="$(sort -u "$RUNNER_TEMP"/verified/verified-*/commit)"
+          [ "${#legs[@]}" = 3 ] && [ "$(printf '%s\n' "$commit" | wc -l)" -eq 1 ] && [ -n "$commit" ] || { echo "::error::The check legs did not all verify one Estimator commit: $commit"; exit 1; }
+          echo "$commit" > "$RUNNER_TEMP/commit"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/again"
+          cd "$RUNNER_TEMP/again"
+          cat "$RUNNER_TEMP"/verified/verified-*/sha256 | sha256sum --strict -c || { echo "::error::The draft changed after the check job verified it"; exit 1; }
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
@@ -208,8 +234,7 @@ jobs:
           [ "$assets" = "$installers" ] || [ "$assets" = "$installers latest.json latest.json.sig" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files, the Linux .tar.gz and optionally latest.json(.sig), not: $assets"; exit 1; }
           # An update note installed builds read must name this release's Windows installer (the app checks the signature).
           if [ "$assets" != "$installers" ]; then
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
-          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
+          python3 -I - "$RUNNER_TEMP/again" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
           import json, sys
           d, repo, tag = sys.argv[1:]
           note = json.load(open(f"{d}/latest.json"))
@@ -228,8 +253,12 @@ jobs:
               assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
           EOF
           fi
+          # the tag carries the verified commit, so the next Ship compares against this build, not editable notes;
+          # dated by its commit, so a re-run makes the same tag object and its push is a no-op
+          GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" git -c user.name=Ship -c user.email=ship@users.noreply.github.com \
+            tag -a "$TAG" -m "Estimator $(cat "$RUNNER_TEMP/commit")"
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/releases-key" && chmod 600 "$RUNNER_TEMP/releases-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/releases-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
+            git push -q "git@github.com:$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
