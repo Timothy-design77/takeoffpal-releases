@@ -179,7 +179,64 @@ class E2ERecord(unittest.TestCase):
         self.assertLess(pnames.index(RECHECK_NAME), pnames.index('Push the release tag and publish the draft as Latest'))
 
 
-RECHECK_NAME = 'The draft still holds the files and Estimator commit every check leg verified'
+class WebRecord(unittest.TestCase):
+    """Estimator's site PRs run the same checker: platform web, the record in e2e/<tree hash of site/>/web.json."""
+    TREE = 'f' * 40
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def check(self, label, expected, *changed):
+        (self.root / 'changed.txt').write_text('\n'.join(changed) + '\n')
+        result = subprocess.run([sys.executable, '-I', str(REPO / '.github/check-e2e-record.py'), self.TREE, 'web', '-',
+                                 str(self.root / 'changed.txt'), str(self.root / 'e2e')], capture_output=True, text=True)
+        out = result.stdout + result.stderr
+        print(f'  {label}: exit {result.returncode}\n' + ''.join(f'    {line}\n' for line in out.splitlines()), flush=True)
+        self.assertEqual(result.returncode, expected, out)
+        return out
+
+    def record(self, **override):
+        folder = self.root / 'e2e' / self.TREE
+        folder.mkdir(parents=True, exist_ok=True)
+        steps = {}
+        for name in ['open_preview', 'sign_up', 'accept_terms', 'download']:
+            (folder / f'web-{name}.png').write_bytes(b'png')
+            steps[name] = {'result': 'pass', 'screenshot': f'web-{name}.png'}
+        record = {'preview_url': 'https://estimator-git-x.vercel.app', 'fresh_install': True, 'used_workarounds': False,
+                  'result': 'pass', 'machine': 'Acer, new Chrome profile', 'tester': 'Codex screen work',
+                  'date': '2026-12-11', 'steps': steps}
+        record.update(override)
+        (folder / 'web.json').write_text(json.dumps(record))
+        return steps
+
+    def test_1_site_page_change_with_no_record_is_refused(self):
+        out = self.check('site/index.html changed, no record: refused', 1, 'site/index.html')
+        self.assertIn('E2E record (web): no readable E2E record', out)
+        for path in ('site/terms/index.html', 'site/site.css', 'site/site.js', 'site/assets/shots/app.webp',
+                     'site/vercel.json', 'site/api/_signup_page.py', 'site/api/_microcopy.json'):
+            self.check(f'{path} changed, no record: refused', 1, path)
+
+    def test_no_customer_facing_change_needs_no_record(self):
+        out = self.check('API logic, site tooling and tests only: no record needed', 0, 'site/api/register.py',
+                         'site/source/check-site.js', 'site/test_legal_pages.py', 'site/ops/export.py', 'README.md')
+        self.assertIn('no front-end change for web, record not required', out)
+
+    def test_web_record(self):
+        steps = self.record()
+        self.assertIn('fresh install passed every step', self.check('a complete web record: passes', 0, 'site/index.html'))
+        self.record(preview_url='')
+        self.assertIn('preview_url is missing', self.check('no preview URL: refused', 1, 'site/index.html'))
+        self.record(steps={k: v for k, v in steps.items() if k != 'accept_terms'})
+        self.assertIn('step accept_terms is missing', self.check('terms not accepted: refused', 1, 'site/index.html'))
+        self.record(used_workarounds=True)
+        self.check('a workaround: refused', 1, 'site/index.html')
+
+
+RECHECK_NAME ='The draft still holds the files and Estimator commit every check leg verified'
 RECHECK = next(s for s in SHIP['jobs']['publish']['steps'] if s.get('name') == RECHECK_NAME)['run']
 GH_PUBLISH = '''#!/bin/sh
 case "$2" in

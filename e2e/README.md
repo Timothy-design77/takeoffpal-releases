@@ -40,3 +40,17 @@ e2e/v5.3.0/macos-download.png ...
 - `paste_right_click`: copy then paste through the right-click menu.
 - `plan_upload`: a real plan PDF through the real file picker, from a folder the app was not started from.
 - `save_reopen`: save a job, quit, reopen the app and the job.
+
+## The website (`web`)
+
+A pull request into Estimator's `site/legal-pages-live` (what Vercel serves as takeoffpal.com) that changes what a
+customer sees (the `web` paths in `.github/check-e2e-record.py`) needs `e2e/<tree>/web.json` in that PR, where
+`<tree>` is `git rev-parse HEAD:site` at the PR's head, so committing the record does not change what it covers. Its
+required check, Site E2E record, runs this checker. Same fields as above, except `preview_url` (the PR's deployed Vercel
+preview, `https://...`) replaces `installer_sha256`, `fresh_install` means a new browser profile, and the steps, in a
+real browser on that preview, are:
+
+- `open_preview`: the home page and every changed page.
+- `sign_up`: the real sign-up form, then the confirm email's link.
+- `accept_terms`: the terms as a customer accepts them.
+- `download`: the download link a customer gets starts the download.
