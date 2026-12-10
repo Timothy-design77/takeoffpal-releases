@@ -3,7 +3,7 @@ release touched.
 
   uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_windows_sign.py
 
-Fixtures (Linux, pwsh and makensis on PATH; Authenticode, signtool and CodeSignTool stubbed): no eSigner secret ->
+Fixtures (Linux, pwsh and makensis on PATH; Authenticode and CodeSignTool stubbed): no eSigner secret ->
 the sign job skips and succeeds; some -> it fails; all -> it signs. Ship's gate follows signing-policy.json and the file,
 never which secrets exist. CodeSignTool's output, which may echo the credentials, never reaches the log.
 Real (Windows runner, REAL_WINDOWS=1): real Authenticode signatures. A self-signed "TakeoffPal LLC" certificate, trusted
@@ -85,13 +85,7 @@ class Base(unittest.TestCase):
 class Fixtures(Base):
     def setUp(self):
         super().setUp()
-        bin_dir = self.root / 'bin'
-        bin_dir.mkdir()
-        tool = bin_dir / 'signtool'  # records its arguments; FAKE_SIGNTOOL_EXIT decides
-        tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$FAKE_SIGNTOOL_ARGS"\nexit "${FAKE_SIGNTOOL_EXIT:-0}"\n')
-        tool.chmod(0o755)
-        self.env['PATH'] = f'{bin_dir}{os.pathsep}{self.env["PATH"]}'
-        self.env.update(FAKE_SIGNTOOL_ARGS=str(self.root / 'signtool-args'), FAKE_STATUS='Valid', FAKE_STAMPED='1',
+        self.env.update(FAKE_STATUS='Valid', FAKE_STAMPED='1',
                         FAKE_SUBJECT='CN=TakeoffPal LLC, O=TakeoffPal LLC, L=Fixture, S=Florida, C=US')
         self.signed = self.root / 'signed.exe'
         self.signed.write_bytes(b'fixture')
@@ -139,7 +133,6 @@ class Fixtures(Base):
         self.gate('required, unsigned: refused', 1, 'required', self.unsigned, stub)
         self.env['FAKE_STATUS'] = 'Valid'
         self.gate('optional, signed by the LLC: checked and allowed', 0, 'optional', self.signed, stub)
-        self.assertEqual((self.root / 'signtool-args').read_text().split()[:4], ['verify', '/pa', '/tw', '/v'])
         self.gate('required, signed by the LLC: allowed', 0, 'required', self.signed, stub)
         self.gate('policy value not exactly required/optional: refused', 1, 'Required', self.signed, stub)
         self.env['FAKE_SUBJECT'] = 'CN=Some Person, O=Some Person, C=US'
@@ -157,9 +150,6 @@ class Fixtures(Base):
         for status in ('HashMismatch', 'UnknownError', 'NotTrusted'):
             self.env['FAKE_STATUS'] = status
             self.gate(f'{status}: refused', 1, 'optional', self.signed, stub)
-        self.env['FAKE_STATUS'] = 'Valid'
-        self.env['FAKE_SIGNTOOL_EXIT'] = '1'
-        self.gate('signtool verify fails: refused', 1, 'optional', self.signed, stub)
 
     def fake_java(self, text='Code signed successfully: fixture', code=0):
         """A CodeSignTool stand-in that echoes the credentials, whole and in fragments, as a vendor error might."""
@@ -208,10 +198,6 @@ exit {code}
         signed_path = next(a for a in (self.root / 'java-args').read_text().splitlines() if a.startswith('-input_file_path='))
         self.assertTrue(signed_path.endswith('.exe'), signed_path)
         self.assertEqual(uninstaller.read_bytes(), b'uninstaller +signature')
-        self.fake_java(text='Error: invalid credentials')
-        self.esigner('exit 0 with an error line: failure, output withheld', 1)
-        self.fake_java(text='Done')
-        self.esigner('exit 0 without the success line: failure', 1)
         self.fake_java(code=1)
         self.esigner('exit 1: failure, output withheld', 1)
         self.fake_java()

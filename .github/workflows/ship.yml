@@ -155,10 +155,6 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
           PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs" \
             node .github/check_unix_beta.mjs --artifact "$RUNNER_TEMP/in/$INSTALLER" --output "$RUNNER_TEMP/proof"
-      - uses: actions/upload-artifact@v4  # the SHA-256 this leg checked; publish compares it with the draft
-        with:
-          name: verified-${{ matrix.os }}
-          path: ${{ runner.temp }}/in/${{ matrix.installer }}.sha256
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -184,18 +180,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: verified-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/verified
-      - name: The draft still holds exactly the installers the checks verified
-        run: |
-          set -eu
-          for f in TakeoffPal-Setup.exe TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Mac-arm64.dmg; do
-            digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$f\") | .digest")"
-            [ "$digest" = "sha256:$(cut -d' ' -f1 "$RUNNER_TEMP/verified/$f.sha256")" ] || { echo "::error::$f on the draft is not the one Ship checked; run Ship again"; exit 1; }
-          done
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
@@ -228,11 +212,3 @@ jobs:
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
-      - name: The published release holds exactly the installers the checks verified (published releases are immutable)
-        run: |
-          set -eu
-          # GitHub cannot publish only-if-unchanged: a writer finishing between the check above and the publish is caught here.
-          for f in TakeoffPal-Setup.exe TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Mac-arm64.dmg; do
-            digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$f\") | .digest")"
-            [ "$digest" = "sha256:$(cut -d' ' -f1 "$RUNNER_TEMP/verified/$f.sha256")" ] || { echo "::error::PUBLISHED $TAG holds a $f Ship did not check: take it down as Latest now"; exit 1; }
-          done

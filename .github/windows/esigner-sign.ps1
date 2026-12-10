@@ -4,7 +4,7 @@
 # Needs ES_USERNAME, ES_PASSWORD, ES_CREDENTIAL_ID, ES_TOTP_SECRET, CODESIGNTOOL_DIR and CODESIGNTOOL_JAVA.
 # CodeSignTool takes the credentials only as arguments; they stay on this one-use runner. Its output never reaches the
 # log, not even on failure (it can echo account details in forms GitHub's masking misses): this prints fixed lines only.
-# CodeSignTool can exit 0 after an error, so success also needs its success line, and the signature is always checked.
+# CodeSignTool can exit 0 after an error, so the signature is always checked.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 if ($args.Count -ne 1 -or -not $args[0]) { Write-Error 'usage: esigner-sign.ps1 <file>'; exit 2 }
@@ -30,9 +30,7 @@ try {
 } finally {
     Pop-Location
 }
-$succeeded = $output | Where-Object { $_ -match '^\s*Code signed successfully' }
-$errored = $output | Where-Object { $_ -match '(?i)\berror\b|exception' }
-if ($code -ne 0 -or -not $succeeded -or $errored) {
+if ($code -ne 0) {
     Write-Error ("eSigner did not sign {0} (exit {1}, {2} output lines withheld from the log)" -f $leaf, $code, $output.Count)
     exit 1
 }

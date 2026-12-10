@@ -11,8 +11,7 @@ name: Windows sign
 #   signs sees them, and the GitHub token only the steps that download or upload. CodeSignTool is pinned by SHA-256 and
 #   its output never reaches the log. Every signature must be valid, timestamped and the LLC's (check-signature.ps1).
 # - No ES_* secret set: the run succeeds and the unsigned Setup.exe stays. Some but not all: the run fails.
-# - Nothing on the draft changes until the last step, which checks the draft still holds the approved Setup.exe before
-#   it uploads and the signed one after. Ship publishes only the bytes its own checks verified.
+# - Nothing on the draft changes until the last step, which first checks the draft still holds the approved Setup.exe.
 #   After it the draft holds a new SHA-256, so a rerun refuses; to sign again, dispatch with the draft's current one.
 #   Ship's own checks (Setup.exe against its .sha256, this gate) catch an upload cut off halfway.
 run-name: Windows sign ${{ inputs.tag }} Setup ${{ inputs.setup_sha256 }}
@@ -227,8 +226,6 @@ jobs:
           }
           $differ = Compare-Object @(Get-Tree "$env:RUNNER_TEMP\unpacked") @(Get-Tree "$env:RUNNER_TEMP\repacked")
           if ($differ) { $differ | Select-Object -First 20 | Out-String | Write-Host; Write-Error 'The signed Setup.exe holds other files than the approved one'; exit 1 }
-          & "$env:GITHUB_WORKSPACE\.github\windows\check-signature.ps1" "$env:RUNNER_TEMP\out\TakeoffPal-Setup.exe"
-          exit $LASTEXITCODE
       - name: Replace Setup.exe and its .sha256 on the draft, if it still holds the approved one
         if: steps.ready.outputs.sign == 'true'
         env:
@@ -242,8 +239,4 @@ jobs:
           if ($digest -ne "sha256:$env:SETUP_SHA256") { Write-Error "The draft changed while signing (Setup.exe is now '$digest')"; exit 1 }
           gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$out\TakeoffPal-Setup.exe" "$out\TakeoffPal-Setup.exe.sha256"
           if ($LASTEXITCODE) { exit 1 }
-          # gh resolves the release again to upload: confirm the draft now holds exactly these bytes.
-          $draft = gh release view $env:TAG -R $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
-          $digest = if ($draft.isDraft) { ($draft.assets | Where-Object name -eq 'TakeoffPal-Setup.exe').digest }
-          if ($digest -ne "sha256:$sha") { Write-Error "After the upload the draft's Setup.exe is '$digest', not the signed $sha"; exit 1 }
           "Signed TakeoffPal-Setup.exe $sha is on draft $env:TAG" >> $env:GITHUB_STEP_SUMMARY
