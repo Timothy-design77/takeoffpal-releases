@@ -54,9 +54,6 @@ jobs:
         run: |
           uv python install 3.12.14
           echo "PYTHON=$(uv python find 3.12.14)" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: '24.19.0'
       - name: Download the installer from the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -132,21 +129,41 @@ jobs:
           TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
           TAKEOFFPAL_EXPECT: open
         run: ./.github/install-test.ps1 -Setup "$env:RUNNER_TEMP\in\TakeoffPal-Setup.exe"
+      - uses: actions/setup-python@v5  # the Mac driver's Python: the runner lets it use accessibility
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      # Mac and Linux open their own window, never a browser (.github/own-window/): installed as an estimator installs
+      # it, then driven through the window (Mac: real clicks on its accessibility tree) and the app's local API.
       - name: Install, open, save and reopen
         if: runner.os != 'Windows'
         env:
           TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
-          TAKEOFFPAL_EXPECT: open
+          PYTHONIOENCODING: utf-8
         run: |
-          npm install --prefix "$RUNNER_TEMP/browser" --no-audit --no-fund playwright@1.56.1
-          PLAYWRIGHT_MODULE="$RUNNER_TEMP/browser/node_modules/playwright/index.mjs" \
-            node .github/check_unix_beta.mjs --artifact "$RUNNER_TEMP/in/$INSTALLER" --output "$RUNNER_TEMP/proof"
+          set -euo pipefail
+          cd .github/own-window
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xvfb xdotool scrot libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+              libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libnss3 libegl1 > /dev/null
+            Xvfb :99 -screen 0 1920x1080x24 & export DISPLAY=:99; sleep 3
+            "$PYTHON" linux.py "$RUNNER_TEMP/proof" "$RUNNER_TEMP/in/$INSTALLER"
+          else
+            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
+            app=$(find "$RUNNER_TEMP/m" -maxdepth 1 -name '*.app' | head -n 1)
+            ditto "$app" "/Applications/Takeoff Pal.app"; hdiutil detach "$RUNNER_TEMP/m"
+            python -m pip install -q pyobjc-framework-ApplicationServices==11.1 pyobjc-framework-Quartz==11.1
+            python mac.py "$RUNNER_TEMP/proof"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: proof-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/proof/*.png
+            ${{ runner.temp }}/proof/*.jpg
+            ${{ runner.temp }}/proof/*.md
             ${{ runner.temp }}/proof/*.log
             ${{ runner.temp }}/proof/*.json
             ${{ runner.temp }}/proof/*.txt
