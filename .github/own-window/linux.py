@@ -61,7 +61,10 @@ def windows():
     rows = []
     for wid in run('xdotool', 'search', '--onlyvisible', '--name', 'Takeoff Pal').split():
         pid = run('xdotool', 'getwindowpid', wid)
-        exe = os.path.realpath(f'/proc/{pid}/exe') if pid.isdigit() else ''
+        try:
+            exe = os.path.realpath(f'/proc/{pid}/exe') if pid.isdigit() else ''
+        except OSError:  # the process just ended
+            exe = ''
         geometry = run('xdotool', 'getwindowgeometry', wid).replace('\n', ' ')
         rows.append({'wid': wid, 'pid': pid, 'exe': exe, 'name': run('xdotool', 'getwindowname', wid),
                      'geometry': geometry})
