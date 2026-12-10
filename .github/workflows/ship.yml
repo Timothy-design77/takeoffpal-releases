@@ -2,7 +2,8 @@ name: Ship
 # The only way a build becomes the download (Latest). Each installer in the draft release must pass Estimator's
 # ship/release_gate.py on its own system: no readable app source, every app .pyc its commit's source compiled, no private
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
-# built-in library, save a job and reopen it. Only then does this push the release tag (a tag ruleset lets only the ship
+# built-in library, save a job and reopen it. An installer whose platform's front end changed since the last Latest also
+# needs a passing record of a real person's fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag ruleset lets only the ship
 # environment's deploy key create tags) and publish the draft as Latest (published releases are immutable).
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
@@ -93,6 +94,20 @@ jobs:
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git clone -q --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
+      - name: Fresh-install E2E record - a front-end change needs a real person's passing record for this platform
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |  # Estimator commits from the notes ("Estimator <commit>"); an unknown range counts as every path touched
+          commit() {
+            gh release view "$@" -R "$GITHUB_REPOSITORY" --json body --jq .body | grep -oE 'Estimator [0-9a-f]{40}' | head -n 1 | cut -c11- || true
+          }
+          new="$(commit "$TAG")" prev="$(commit)"
+          if [ -z "$new" ] || [ -z "$prev" ] || ! git -C "$RUNNER_TEMP/estimator" diff --name-only "$prev" "$new" > "$RUNNER_TEMP/changed.txt"; then
+            echo ALL > "$RUNNER_TEMP/changed.txt"
+          fi
+          echo "Estimator ${prev:-unknown} to ${new:-unknown}: $(wc -l < "$RUNNER_TEMP/changed.txt") paths"
+          case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
+          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" e2e
       - name: Release gate
         run: |
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
