@@ -94,7 +94,7 @@ jobs:
         with:
           name: mac-verified
           path: ${{ runner.temp }}/mac-verified
-          retention-days: 1
+          retention-days: 30  # as long as GitHub lets publish be re-run
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -175,6 +175,9 @@ jobs:
           read -r mac_sha mac_signed < "$RUNNER_TEMP/mac-verified/TakeoffPal-Mac-arm64.dmg"
           digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "TakeoffPal-Mac-arm64.dmg") | .digest')"
           [ "$digest" = "sha256:$mac_sha" ] || { echo "::error::The draft's Mac DMG (${digest:-no digest}) is not the one the check job verified (sha256:$mac_sha)"; exit 1; }
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/mac-sum"
+          [ "$(cut -d' ' -f1 < "$RUNNER_TEMP/mac-sum/TakeoffPal-Mac-arm64.dmg.sha256")" = "$mac_sha" ] \
+            || { echo "::error::TakeoffPal-Mac-arm64.dmg.sha256 does not name the DMG the check job verified"; exit 1; }
           # An update note installed builds read must name this release's Windows installer (the app checks the signature).
           if [ "$assets" != "$installers" ]; then
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -D "$RUNNER_TEMP/note"

@@ -198,7 +198,10 @@ run otherteam all FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (OTHER
 if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'TakeoffPal LLC (TEAM123456)' <<< "$out"; then
   pass "a certificate in the same name but another team: refused, nothing signed"
 else fail "other team (code=$code)"; fi
-run noteam all APPLE_POLICY="$here/../signing-policy.json"
+unpinned="$root/unpinned.json"
+python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["apple_team_id"] = ""; json.dump(p, open(sys.argv[2], "w"))' \
+  "$policy" "$unpinned"
+run noteam all APPLE_POLICY="$unpinned"
 if [ "$code" != 0 ] && ! grep -q -e '^security' -e '^codesign' <<< "$log" && grep -q 'apple_team_id' <<< "$out"; then
   pass "no apple_team_id in the policy: refused before any keychain or signing"
 else fail "no team pin (code=$code)"; fi

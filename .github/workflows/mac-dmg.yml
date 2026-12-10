@@ -3,7 +3,8 @@ name: Mac DMG
 # free macOS runner, attaches it to the same draft, and removes the zip. ship.yml then checks the DMG with the others.
 # With the five APPLE_* secrets set, .github/sign-and-notarize-mac.sh signs the app with TakeoffPal LLC's Developer ID and
 # signs, notarizes and staples the DMG; with none of them the DMG is unsigned, as before; with only some, the job fails.
-# Nothing on the draft changes until the last step, so a failed run can simply be started again.
+# Nothing on the draft changes until the last step, so a run that fails earlier can simply be started again; if the last
+# step fails partway, start Build again for the commit (it puts the zip back).
 on:
   workflow_dispatch:
     inputs:
