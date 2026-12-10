@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mac-dmg.yml: sign-and-notarize-mac.sh <folder holding TakeoffPal.app> <dmg to make>
+# mac-dmg.yml: sign-and-notarize-mac.sh <folder holding the one .app> <dmg to make>
 # With all five APPLE_* secrets set, signs every Mach-O in the app and then the app with the Developer ID that
 # signing-policy.json names (signer and apple_team_id), makes and signs the DMG, notarizes and staples it, and fails unless
 # check-mac-dmg.sh (Ship's own Mac check) accepts the result. With none of them set, makes the same unsigned DMG as
@@ -7,7 +7,6 @@
 # signed. Secret values are never printed; the keychain and key files live only in $RUNNER_TEMP/apple, deleted on exit.
 set -euo pipefail
 folder=$1 dmg=$2
-app="$folder/TakeoffPal.app"
 here="$(cd "$(dirname "$0")" && pwd)"
 entitlements="$here/macos-entitlements.plist"
 
@@ -36,6 +35,9 @@ signer="$(policy signer)" team="$(policy apple_team_id)"
 [[ -n "$signer" && $team =~ ^[A-Z0-9]{10}$ ]] \
   || { echo "::error::Record the LLC's 10-character apple_team_id in signing-policy.json before signing"; exit 1; }
 want="Developer ID Application: $signer ($team)"
+apps=("$folder"/*.app)  # the one app to sign, whatever its name ("Takeoff Pal.app" today)
+[[ ${#apps[@]} == 1 && -d ${apps[0]} ]] || { echo "::error::$folder must hold exactly one .app, not: ${apps[*]}"; exit 1; }
+app="${apps[0]}"
 
 # A keychain only this run uses, under a password made here; the .p12 is deleted as soon as it is imported.
 work="$RUNNER_TEMP/apple" keychain="$RUNNER_TEMP/apple/signing.keychain-db"

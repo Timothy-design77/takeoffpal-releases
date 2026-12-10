@@ -33,8 +33,11 @@ gatekeeper -t open --context context:primary-signature "$dmg"
 mount="$(mktemp -d "${RUNNER_TEMP:-/tmp}/dmg.XXXXXX")"
 hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" > /dev/null
 trap 'hdiutil detach "$mount" > /dev/null 2>&1 || hdiutil detach -force "$mount" > /dev/null 2>&1 || true' EXIT
-codesign --verify --deep --strict --verbose=2 "$mount/TakeoffPal.app"
-authority "$mount/TakeoffPal.app"
-gatekeeper -t exec "$mount/TakeoffPal.app"
-python3 -I "$here/mac-manifest.py" check "$mount/TakeoffPal.app/Contents/Resources/bundle"
+apps=("$mount"/*.app)  # the one app the DMG holds, whatever its name ("Takeoff Pal.app" today)
+[[ ${#apps[@]} == 1 && -d ${apps[0]} ]] || { echo "::error::The DMG must hold exactly one .app, not: ${apps[*]}"; exit 1; }
+app="${apps[0]}"
+codesign --verify --deep --strict --verbose=2 "$app"
+authority "$app"
+gatekeeper -t exec "$app"
+python3 -I "$here/mac-manifest.py" check "$app/Contents/Resources/bundle"
 echo "DMG and app: $want, notarized and stapled"
