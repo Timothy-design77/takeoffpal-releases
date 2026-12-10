@@ -115,6 +115,11 @@ class E2ERecord(unittest.TestCase):
         self.assertIn('step sign_in is missing', self.ship('a missing step: refused', 1, new))
         self.record(fresh_install=False, result='fail', machine='')
         self.ship('not fresh, failed, no machine: refused', 1, new)
+        self.record(steps={**steps, 'open': {'result': 'pass', 'screenshot': '../../README.md'}}, tester=True,
+                    date='Dec 11')
+        out = self.ship('a screenshot outside the record folder, tester not text, bad date: refused', 1, new)
+        for text in ('step open screenshot', 'tester is missing', 'date is'):
+            self.assertIn(text, out)
 
     def test_complete_record_passes(self):
         self.record()
@@ -125,7 +130,23 @@ class E2ERecord(unittest.TestCase):
         out = self.ship('only engine and Windows paths changed: no record needed', 0,
                         self.change('src/estimator/engine/rules.py', 'scripts/install_windows_app.ps1'))
         self.assertIn('no front-end change for macos, record not required', out)
-        self.ship('the same range on Windows: refused', 1, self.git('rev-parse', 'HEAD'), runner_os='Windows')
+        out = self.ship('the same range on Windows: refused', 1, self.git('rev-parse', 'HEAD'), runner_os='Windows')
+        self.assertIn('E2E record (windows): no readable E2E record', out)
+
+    def test_paths_git_would_quote_or_rename_and_runtime_locks_count(self):
+        out = self.ship('frontend/café.png added (git would quote it): refused', 1, self.change('frontend/café.png'))
+        self.assertIn('E2E record (macos)', out)
+        self.change('frontend/old.ts')
+        self.git('mv', 'frontend/old.ts', 'old.ts')
+        self.git('commit', '-q', '-m', 'moved out of frontend/')
+        self.prev = self.git('rev-parse', 'HEAD~1')
+        self.ship('a file moved out of frontend/: refused', 1, self.git('rev-parse', 'HEAD'))
+        self.prev = self.git('rev-parse', 'HEAD')
+        self.ship('requirements-macos.lock changed (the Qt runtime): refused', 1, self.change('requirements-macos.lock'))
+        out = self.ship('the same range on Linux: no record needed', 0, self.git('rev-parse', 'HEAD'), runner_os='Linux')
+        self.assertIn('no front-end change for linux', out)
+        out = self.ship('frontend/ on Linux, no record: refused', 1, self.change('frontend/x.ts'), runner_os='Linux')
+        self.assertIn('E2E record (linux): no readable E2E record', out)
 
     def test_unknown_range_means_required(self):
         new = self.change('README.md')

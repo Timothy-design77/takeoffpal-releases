@@ -4,7 +4,8 @@ Ship publishes an installer whose platform's front end changed since the last La
 record here (`.github/check-e2e-record.py` lists which Estimator paths count for which platform). A real person, or a
 screen-work session on a real machine, installs the exact draft installer as a new customer would and records it.
 
-One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it:
+One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it
+(plain `.png` or `.jpg` names in the same folder):
 
 ```
 e2e/v5.3.0/macos.json
@@ -32,7 +33,8 @@ e2e/v5.3.0/macos-download.png ...
 }
 ```
 
-- `download`: from takeoffpal.com's download link, as a customer gets it.
+- `download`: the exact draft installer (Latest is still the old build), in a browser on the fresh machine, so the
+  system treats it as a customer's download (on a Mac, quarantine applies).
 - `install` and `open`: only what the install page tells a customer to do. Any Terminal command, `xattr`, right-click
   Open, or settings change the customer is not told to make means `used_workarounds: true`, and Ship refuses it.
 - `sign_in`: with a real key or account.
