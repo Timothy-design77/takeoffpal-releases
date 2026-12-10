@@ -2,7 +2,8 @@ name: Site health
 # Model-free live check of takeoffpal.com every 15 minutes. A failed run emails the repo owner at once (GitHub's
 # failed-workflow notice). It fails when takeoffpal.com/register, takeoffpal.com/download or the beta download page
 # (takeoffpal-beta.vercel.app/download) does not answer 200, when the beta page's three installer links do not
-# resolve, when takeoffpal.com/api/accept does not keep a real acceptance (200), or when
+# resolve, when this repo's download page (GitHub Pages) does not link the three latest installers (so not "Coming
+# soon" or a pinned release), when takeoffpal.com/api/accept does not keep a real acceptance (200), or when
 # takeoffpal.com/api/register?health=1 does not answer {"ok":true} (RESEND_API_KEY unset, or a build without sign-up notices). That acceptance is marked as this
 # check: page /health-check, host github-actions-health-check. This repo is public, so the runs cost nothing.
 on:
@@ -27,6 +28,7 @@ jobs:
           import html, json, re, time, urllib.error, urllib.request
 
           SITE, BETA = 'https://takeoffpal.com', 'https://takeoffpal-beta.vercel.app/download'
+          PAGES = 'https://timothy-design77.github.io/takeoffpal-releases/'
 
           def ask(url, body=None, method=None):
               """(status, text) of one request, retried twice on a network error or a 5xx."""
@@ -35,7 +37,8 @@ jobs:
                       'User-Agent': 'takeoffpal-site-health', **({'Content-Type': 'application/json'} if body else {})})
                   try:
                       with urllib.request.urlopen(request, timeout=20) as response:
-                          return response.status, response.read().decode('utf-8', 'replace')
+                          # HEAD: no body (urllib follows the asset's redirect as a GET; reading it downloads the installer)
+                          return response.status, '' if method == 'HEAD' else response.read().decode('utf-8', 'replace')
                   except urllib.error.HTTPError as error:
                       status, text = error.code, ''
                   except OSError as error:
@@ -47,20 +50,21 @@ jobs:
 
           failed = []
           pages = {}
-          for url in (SITE + '/register', SITE + '/download', BETA):
+          for url in (SITE + '/register', SITE + '/download', BETA, PAGES):
               status, pages[url] = ask(url)
               print(f'{url}: {status}')
               if status != 200:
                   failed.append(f'{url} answered {status}')
-          links = re.findall(r'https://github\.com/Timothy-design77/takeoffpal-releases/releases/latest/download/[\w.-]+',
-                             pages[BETA])
-          for link in sorted(set(links)):
-              status, _ = ask(link, method='HEAD')
-              print(f'{link.rsplit("/", 1)[1]}: {status}')
-              if status != 200:
-                  failed.append(f'{link} answered {status}')
-          if len(set(links)) != 3:
-              failed.append(f'{BETA} lists {len(set(links))} installer links, not 3')
+          for page in (BETA, PAGES):  # three latest installer links each ("Coming soon" or a pinned tag leaves fewer)
+              links = set(re.findall(
+                  r'https://github\.com/Timothy-design77/takeoffpal-releases/releases/latest/download/[\w.-]+', pages[page]))
+              for link in sorted(links):
+                  status, _ = ask(link, method='HEAD')
+                  print(f'{link.rsplit("/", 1)[1]}: {status}')
+                  if status != 200:
+                      failed.append(f'{link} answered {status}')
+              if len(links) != 3:
+                  failed.append(f'{page} lists {len(links)} installer links, not 3')
           status, text = ask(SITE + '/api/register?health=1')
           print(f'/api/register?health=1: {status}')
           if status != 200 or text != '{"ok":true}':  # a page instead of this answer is a build without the notices
