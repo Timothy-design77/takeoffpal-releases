@@ -7,7 +7,7 @@ Set-StrictMode -Version 3
 if ($args.Count -lt 1) { Write-Error 'usage: check-signature.ps1 <file>...'; exit 2 }
 $signer = (Get-Content -Raw -LiteralPath "$PSScriptRoot/../signing-policy.json" | ConvertFrom-Json).signer
 if (-not $signer -or $signer -ne $signer.Trim()) { Write-Error 'signing-policy.json has no usable signer'; exit 1 }
-$signtool = (Get-Command signtool -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+$signtool = Get-Command signtool -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
 if (-not $signtool) {
     $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
         Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
