@@ -738,24 +738,15 @@ def main():
         finish('macOS')
     time.sleep(5)
 
-    done = set()
-    exercise(win, 'job open', done)
-    settings(win, 'job open', done, name)
-
-    # Job > Open job: the Open panel, cancelled. Qt may not attach a just-opened menu's items to its tree: open it again.
-    for attempt in (1, 2):
-        click_node(win, job_button(win, name, 10), 'the Job menu')
-        time.sleep(1.0)
-        shot('job-menu-clicked', f'right after clicking the Job menu (is the menu open?), try {attempt}')
-        item = wait(lambda: next((n for n in walk(win.app) if n['AXRole'] in ('AXMenuItem', 'AXButton')
-                                  and label(n).startswith('Open job')), None), 10, 1.0)  # its own window, if Qt gives it one
-        if item is not None or attempt == 2:
-            break
-        press(ESCAPE)
-        time.sleep(1.0)
+    # Job > Open job: the Open panel, cancelled. First, while Qt's tree is fresh: after the Settings pass it no longer
+    # gives the menu's items (runs 48586765625, 48588111175), though the menu shows them.
+    click_node(win, job_button(win, name, 10), 'the Job menu')
+    time.sleep(1.0)
+    shot('job-menu-clicked', 'right after clicking the Job menu (is the menu open?)')
+    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
     check('the Job menu shows Open job', item is not None)
     if item is None:
-        dump(walk(win.app), 'job-menu')
+        dump(win.page(), 'job-menu')
     if item is not None:
         click_node(win, item, 'Open job')
         panel = wait(win.open_panel, 20, 1)
@@ -764,6 +755,10 @@ def main():
         osa('key code 53')
         check('Cancel closes the panel and the job stays open', wait(lambda: not win.open_panel(), 10, 1)
               and job_button(win, name) is not None)
+
+    done = set()
+    exercise(win, 'job open', done)
+    settings(win, 'job open', done, name)
 
     # The estimator's change: one count of a library part placed on the sheet; it saves; quit; relaunch; reopen; it held.
     press(ESCAPE)
