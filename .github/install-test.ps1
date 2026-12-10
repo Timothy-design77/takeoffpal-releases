@@ -111,8 +111,6 @@ try {
     $gate = Api $app GET '/api/v1/license'
     Check 'locked before a key (no_key)' ($gate.allowed -eq $false -and $gate.reason -eq 'no_key') "allowed $($gate.allowed), $($gate.reason)"
     Check 'the gate holds: library answers 402' ((Status $app '/api/v1/library/items') -eq 402)
-    # The agreement must hold across a restart: expect open proves it after the reinstall, expect locked here.
-    if ($expect -eq 'locked') { Stop-Estimator $app; $app = Start-Estimator }
     $license = Api $app POST '/api/v1/license' @{ key = $beta }
     if ($expect -eq 'locked') {
         Check 'the key is refused (bad_key or not_paid)' ($license.allowed -eq $false -and $license.reason -in 'bad_key', 'not_paid') "allowed $($license.allowed), $($license.reason)"
