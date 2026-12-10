@@ -74,11 +74,27 @@ jobs:
           rule="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["mac"])' .github/signing-policy.json)"
           case "$rule" in required|optional) ;; *) echo "::error::signing-policy.json mac is '$rule'"; exit 1 ;; esac
           dmg="$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-          if [ "$rule" = optional ] && ! codesign -dv "$dmg" > /dev/null 2>&1; then
-            echo "Unsigned Mac DMG allowed: signing-policy.json mac is optional (publish then refuses a mac update note)"
-            exit 0
+          signed=1
+          if ! probe="$(codesign -dv "$dmg" 2>&1)"; then
+            [[ $probe == *"code object is not signed at all"* ]] || { echo "$probe"; echo "::error::codesign cannot read the DMG's signature"; exit 1; }
+            signed=0
           fi
-          bash .github/check-mac-dmg.sh "$dmg"
+          if [ "$signed" = 1 ]; then
+            bash .github/check-mac-dmg.sh "$dmg"
+          elif [ "$rule" = optional ]; then
+            echo "Unsigned Mac DMG allowed: signing-policy.json mac is optional (publish refuses a mac update note for it)"
+          else
+            echo "::error::signing-policy.json requires a signed Mac DMG"; exit 1
+          fi
+          # What publish may ship: exactly these bytes, and whether they were verified as signed.
+          mkdir -p "$RUNNER_TEMP/mac-verified"
+          echo "$(shasum -a 256 "$dmg" | cut -d' ' -f1) $signed" > "$RUNNER_TEMP/mac-verified/TakeoffPal-Mac-arm64.dmg"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: mac-verified
+          path: ${{ runner.temp }}/mac-verified
+          retention-days: 1
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -144,6 +160,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-verified
+          path: ${{ runner.temp }}/mac-verified
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
@@ -151,26 +171,28 @@ jobs:
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
           installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
           [ "$assets" = "$installers" ] || [ "$assets" = "$installers latest.json latest.json.sig" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files, the Linux .tar.gz and optionally latest.json(.sig), not: $assets"; exit 1; }
+          # The Mac DMG must be exactly the bytes the check job verified (GitHub's own digest of the asset).
+          read -r mac_sha mac_signed < "$RUNNER_TEMP/mac-verified/TakeoffPal-Mac-arm64.dmg"
+          digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name == "TakeoffPal-Mac-arm64.dmg") | .digest')"
+          [ "$digest" = "sha256:$mac_sha" ] || { echo "::error::The draft's Mac DMG (${digest:-no digest}) is not the one the check job verified (sha256:$mac_sha)"; exit 1; }
           # An update note installed builds read must name this release's Windows installer (the app checks the signature).
           if [ "$assets" != "$installers" ]; then
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
-          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Setup.exe.sha256 -D "$RUNNER_TEMP/note"
+          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" "$mac_sha" "$mac_signed" <<'EOF'
           import json, sys
-          d, repo, tag = sys.argv[1:]
+          d, repo, tag, mac_sha, mac_signed = sys.argv[1:]
           note = json.load(open(f"{d}/latest.json"))
           w = note["windows"]
           url = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Setup.exe"
           assert w["url"].lower() == url.lower(), f"latest.json windows url {w['url']!r} is not {url}"
           sha = open(f"{d}/TakeoffPal-Setup.exe.sha256").read().split()[0]
           assert w["sha256"].lower() == sha.lower(), f"latest.json windows sha256 {w['sha256']!r} is not {sha}"
-          if "mac" in note:  # only a DMG the check job verified as signed: under "required" it verified every DMG
-              policy = json.load(open(".github/signing-policy.json"))
-              assert policy["mac"] == "required", 'latest.json names mac, but signing-policy.json mac is not "required"'
+          if "mac" in note:  # only the DMG the check job verified, and only once it verified it as signed
+              assert mac_signed == "1", "latest.json names mac, but the check job found the Mac DMG unsigned"
               m = note["mac"]
               murl = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
               assert m["url"].lower() == murl.lower(), f"latest.json mac url {m['url']!r} is not {murl}"
-              msha = open(f"{d}/TakeoffPal-Mac-arm64.dmg.sha256").read().split()[0]
-              assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
+              assert m["sha256"].lower() == mac_sha, f"latest.json mac sha256 {m['sha256']!r} is not {mac_sha}"
           EOF
           fi
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/releases-key" && chmod 600 "$RUNNER_TEMP/releases-key"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mac-dmg.yml: sign-and-notarize-mac.sh <folder holding TakeoffPal.app> <dmg to make>
-# With all five APPLE_* secrets set, signs every Mach-O in the app and then the app with the Developer ID in
-# signing-policy.json's signer name (TakeoffPal LLC), makes and signs the DMG, notarizes and staples it, and fails unless
+# With all five APPLE_* secrets set, signs every Mach-O in the app and then the app with the Developer ID that
+# signing-policy.json names (signer and apple_team_id), makes and signs the DMG, notarizes and staples it, and fails unless
 # check-mac-dmg.sh (Ship's own Mac check) accepts the result. With none of them set, makes the same unsigned DMG as
 # before. With only some of them set it fails, so a typo in one secret can never ship an unsigned DMG as if it were
 # signed. Secret values are never printed; the keychain and key files live only in $RUNNER_TEMP/apple, deleted on exit.
@@ -10,9 +10,6 @@ folder=$1 dmg=$2
 app="$folder/TakeoffPal.app"
 here="$(cd "$(dirname "$0")" && pwd)"
 entitlements="$here/macos-entitlements.plist"
-# The legal name the Developer ID must carry: signing-policy.json's "signer" (APPLE_SIGNER_NAME overrides it in tests).
-signer="${APPLE_SIGNER_NAME:-$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["signer"])' \
-  "$here/signing-policy.json")}"
 
 make_dmg() {
   ln -s /Applications "$folder/Applications"
@@ -32,6 +29,13 @@ if [ -n "$missing" ]; then
   echo "::error::Some Apple signing secrets are set but these are not:$missing. Set all five or none."
   exit 1
 fi
+# Only "Developer ID Application: <signer> (<apple_team_id>)" from signing-policy.json (APPLE_POLICY: tests only).
+policy() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+  "${APPLE_POLICY:-$here/signing-policy.json}" "$1"; }
+signer="$(policy signer)" team="$(policy apple_team_id)"
+[[ -n "$signer" && $team =~ ^[A-Z0-9]{10}$ ]] \
+  || { echo "::error::Record the LLC's 10-character apple_team_id in signing-policy.json before signing"; exit 1; }
+want="Developer ID Application: $signer ($team)"
 
 # A keychain only this run uses, under a password made here; the .p12 is deleted as soon as it is imported.
 work="$RUNNER_TEMP/apple" keychain="$RUNNER_TEMP/apple/signing.keychain-db"
@@ -49,16 +53,15 @@ security import "$work/developer-id.p12" -k "$keychain" -f pkcs12 -P "$APPLE_DEV
 rm "$work/developer-id.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
 security list-keychains -d user -s "$keychain"
-# Only "Developer ID Application: <signer> (<team>)": a personal certificate or another name is refused.
-identity="" want=""
+# A personal certificate, another name or another team is refused.
+identity=""
 while IFS= read -r row; do
-  if [[ $row =~ ^\ *[0-9]+\)\ ([0-9A-F]{40})\ \"(Developer\ ID\ Application:\ (.*)\ \([A-Z0-9]{10}\))\"$ ]] \
-      && [ "${BASH_REMATCH[3]}" = "$signer" ]; then
-    identity="${BASH_REMATCH[1]}" want="${BASH_REMATCH[2]}"
+  if [[ $row =~ ^\ *[0-9]+\)\ ([0-9A-F]{40})\ \"(.*)\"$ ]] && [ "${BASH_REMATCH[2]}" = "$want" ]; then
+    identity="${BASH_REMATCH[1]}"
     break
   fi
 done <<< "$(security find-identity -v -p codesigning "$keychain")"
-[ -n "$identity" ] || { echo "::error::APPLE_DEVELOPER_ID_P12 holds no valid Developer ID Application identity for $signer"; exit 1; }
+[ -n "$identity" ] || { echo "::error::APPLE_DEVELOPER_ID_P12 holds no valid identity named \"$want\""; exit 1; }
 echo "Signing as $want"
 
 # Inside-out: every Mach-O in the app, deepest first, then the app (the launcher may be a shell script, not Mach-O).
@@ -92,6 +95,6 @@ if [ "$status" != Accepted ]; then
 fi
 xcrun stapler staple "$dmg"
 
-# Check what ships exactly as Ship will: the stapled DMG, and the app as it comes out of it, both $want.
-APPLE_SIGNER_NAME="$signer" bash "$here/check-mac-dmg.sh" "$dmg" "$want"
+# Check what ships exactly as Ship will: the stapled DMG, and the app as it comes out of it.
+bash "$here/check-mac-dmg.sh" "$dmg"
 echo "Signed, notarized and stapled: $dmg"

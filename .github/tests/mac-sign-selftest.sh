@@ -56,9 +56,10 @@ cat > "$stubs/hdiutil" << 'EOF'
 #!/usr/bin/env bash
 echo "hdiutil $*" >> "$STUB_LOG"
 case "$1" in
-  create) : > "${!#}" ;;
+  # The image holds the app as it was when the DMG was made, not the live staging folder.
+  create) : > "${!#}"; rm -rf "$STUB_LOG.image"; mkdir -p "$STUB_LOG.image"; cp -R "$FAKE_APP_SRC" "$STUB_LOG.image/" ;;
   attach) for ((i = 1; i <= $#; i++)); do
-      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}"; cp -R "$FAKE_APP_SRC" "${!j}/"; fi
+      if [ "${!i}" = -mountpoint ]; then j=$((i + 1)); mkdir -p "${!j}"; cp -R "$STUB_LOG.image/TakeoffPal.app" "${!j}/"; fi
     done ;;
 esac
 exit 0
@@ -93,6 +94,11 @@ files = {p.relative_to(b).as_posix(): {'bytes': p.stat().st_size, 'sha256': hash
 PY
 }
 
+# A policy with the LLC's Team ID recorded (the real one has none yet).
+policy="$root/policy.json"
+python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["apple_team_id"] = "TEAM123456"; json.dump(p, open(sys.argv[2], "w"))' \
+  "$here/../signing-policy.json" "$policy"
+
 SECRETS=(APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_P12_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER)
 run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code, $out, $log
   local name=$1 which=$2; shift 2
@@ -101,7 +107,7 @@ run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code,
   make_app "$case_dir/disk"
   export STUB_LOG="$case_dir/calls.log"
   : > "$STUB_LOG"
-  local -a envs=(PATH="$stubs:$PATH" RUNNER_TEMP="$case_dir/tmp" STUB_LOG="$STUB_LOG"
+  local -a envs=(PATH="$stubs:$PATH" RUNNER_TEMP="$case_dir/tmp" STUB_LOG="$STUB_LOG" APPLE_POLICY="$policy"
     FAKE_APP_SRC="$case_dir/disk/TakeoffPal.app"
     FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" FAKE_NOTARY=Accepted
     FAKE_SPCTL="Notarized Developer ID")
@@ -113,7 +119,7 @@ run() {  # run <case> <secret count: all|none|some> [VAR=value ...]; sets $code,
   esac
   envs+=("$@")
   code=0
-  local -a unset=(-u APPLE_SIGNER_NAME)
+  local -a unset=(-u APPLE_POLICY)
   for name in "${SECRETS[@]}"; do unset+=(-u "$name"); done
   out="$(env "${unset[@]}" "${envs[@]}" \
     bash "$script" "$case_dir/disk" "$case_dir/out.dmg" 2>&1)" || code=$?
@@ -143,10 +149,10 @@ ok=1
 grep -q 'Signed, notarized and stapled' <<< "$out" || ok=0
 # Nothing secret reaches the job log ($out). The .p12 and the .p8 also never appear in any command line ($log); the
 # .p12 password and the key and issuer IDs are command-line arguments of Apple's own tools on the runner.
-for secret in p12-secret pw-secret-value key-secret-value issuer-secret-value KEYID12345; do
+for secret in p12-secret "$(printf 'p12-secret-bytes' | base64)" pw-secret-value key-secret-value issuer-secret-value KEYID12345; do
   grep -q -- "$secret" <<< "$out" && { echo "  $secret appears in the job log"; ok=0; }
 done
-for secret in p12-secret key-secret-value; do
+for secret in p12-secret "$(printf 'p12-secret-bytes' | base64)" key-secret-value; do
   grep -q -- "$secret" <<< "$log" && { echo "  $secret appears in a command line"; ok=0; }
 done
 signed="$(grep -c '^codesign --force --timestamp --options runtime --sign 0123456789ABCDEF0123456789ABCDEF01234567 --entitlements ' <<< "$log" || true)"
@@ -166,7 +172,7 @@ else fail "all secrets"; fi
 
 # 4. A certificate in another name (for example a personal one): refuse before signing anything.
 run personal all FAKE_IDENTITY="Developer ID Application: Some Person (TEAM123456)"
-if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'identity for TakeoffPal LLC' <<< "$out"; then
+if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'TakeoffPal LLC (TEAM123456)' <<< "$out"; then
   pass "certificate not in the LLC's name: refused, nothing signed"
 else fail "personal certificate (code=$code)"; fi
 
@@ -182,10 +188,20 @@ if [ "$code" != 0 ] && grep -q 'Gatekeeper rejects' <<< "$out"; then
   pass "Gatekeeper without Notarized Developer ID: fails"
 else fail "Gatekeeper not notarized (code=$code)"; fi
 
-# 7. The expected legal name comes from signing-policy.json; APPLE_SIGNER_NAME overrides it (here, as D&B might list it).
-run rename all FAKE_IDENTITY="Developer ID Application: TAKEOFFPAL LLC (TEAM123456)" APPLE_SIGNER_NAME="TAKEOFFPAL LLC"
-if [ "$code" = 0 ]; then pass "APPLE_SIGNER_NAME matches the exact name on the certificate"; else fail "signer rename (code=$code)"; fi
-
+# 7. The expected identity is exactly signing-policy.json's signer and apple_team_id.
+renamed="$root/renamed.json"
+python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["signer"] = "TAKEOFFPAL LLC"; json.dump(p, open(sys.argv[2], "w"))' \
+  "$policy" "$renamed"
+run rename all FAKE_IDENTITY="Developer ID Application: TAKEOFFPAL LLC (TEAM123456)" APPLE_POLICY="$renamed"
+if [ "$code" = 0 ]; then pass "the policy's signer and team match the certificate exactly"; else fail "signer rename (code=$code)"; fi
+run otherteam all FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (OTHER12345)"
+if [ "$code" != 0 ] && ! grep -q '^codesign' <<< "$log" && grep -q 'TakeoffPal LLC (TEAM123456)' <<< "$out"; then
+  pass "a certificate in the same name but another team: refused, nothing signed"
+else fail "other team (code=$code)"; fi
+run noteam all APPLE_POLICY="$here/../signing-policy.json"
+if [ "$code" != 0 ] && ! grep -q -e '^security' -e '^codesign' <<< "$log" && grep -q 'apple_team_id' <<< "$out"; then
+  pass "no apple_team_id in the policy: refused before any keychain or signing"
+else fail "no team pin (code=$code)"; fi
 echo
 # 9. The bundle's build-manifest.json follows signing: refreshed for exactly the signed files before sealing, and the
 #    app mounted from the final DMG matches it (what Estimator's release gate checks).
@@ -200,7 +216,7 @@ make_app "$root/tampered2/disk"
 printf 'x' >> "$root/tampered2/disk/TakeoffPal.app/Contents/Resources/bundle/library.txt"
 mkdir -p "$root/tampered2/tmp"
 code=0
-out="$(env PATH="$stubs:$PATH" RUNNER_TEMP="$root/tampered2/tmp" STUB_LOG="$root/tampered2.log" \
+out="$(env PATH="$stubs:$PATH" RUNNER_TEMP="$root/tampered2/tmp" STUB_LOG="$root/tampered2.log" APPLE_POLICY="$policy" \
   FAKE_APP_SRC="$root/tampered2/disk/TakeoffPal.app" FAKE_IDENTITY="Developer ID Application: TakeoffPal LLC (TEAM123456)" \
   FAKE_NOTARY=Accepted FAKE_SPCTL="Notarized Developer ID" APPLE_DEVELOPER_ID_P12="$(printf p12 | base64)" \
   APPLE_DEVELOPER_ID_P12_PASSWORD=pw APPLE_API_KEY=k APPLE_API_KEY_ID=KEYID12345 APPLE_API_ISSUER=i \

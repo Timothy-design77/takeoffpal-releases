@@ -1,25 +1,23 @@
 #!/usr/bin/env bash
-# check-mac-dmg.sh <dmg> [identity]: a signed Mac DMG is fit to ship. Run by sign-and-notarize-mac.sh after stapling and
-# by ship.yml on the draft's DMG. Passes only when the DMG is stapled, its signature and the app's inside it verify, both
-# are signed by the same "Developer ID Application: <signing-policy.json signer> (<team>)" (exactly [identity] when
-# given), Gatekeeper accepts both as notarized Developer ID code, and the app's bundle still matches its
-# build-manifest.json (what Estimator's release gate checks).
+# check-mac-dmg.sh <dmg>: a signed Mac DMG is fit to ship. Run by sign-and-notarize-mac.sh after stapling and by
+# ship.yml on the draft's DMG. Passes only when the DMG is stapled, its signature and the app's inside it verify, both
+# are signed by exactly "Developer ID Application: <signer> (<apple_team_id>)" from signing-policy.json, Gatekeeper
+# accepts both as notarized Developer ID code, and the app's bundle still matches its build-manifest.json (what
+# Estimator's release gate checks). APPLE_POLICY names another policy file (tests only).
 set -euo pipefail
-dmg=$1 want=${2:-}
+dmg=$1
 here="$(cd "$(dirname "$0")" && pwd)"
-signer="${APPLE_SIGNER_NAME:-$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["signer"])' \
-  "$here/signing-policy.json")}"
+policy() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+  "${APPLE_POLICY:-$here/signing-policy.json}" "$1"; }
+signer="$(policy signer)" team="$(policy apple_team_id)"
+[[ -n "$signer" && $team =~ ^[A-Z0-9]{10}$ ]] \
+  || { echo "::error::signing-policy.json needs the signer and its 10-character apple_team_id to check a signed DMG"; exit 1; }
+want="Developer ID Application: $signer ($team)"
 
 authority() {  # the leaf signer: the first Authority= line
   local leaf
   leaf="$(codesign -dvv "$1" 2>&1 | grep -m1 '^Authority=' || true)"
-  if [[ $leaf =~ ^Authority=(Developer\ ID\ Application:\ (.*)\ \([A-Z0-9]{10}\))$ ]] \
-      && [ "${BASH_REMATCH[2]}" = "$signer" ] && { [ -z "$want" ] || [ "${BASH_REMATCH[1]}" = "$want" ]; }; then
-    want="${BASH_REMATCH[1]}"
-  else
-    echo "::error::$1 is not signed by ${want:-Developer ID Application: $signer} (${leaf:-no signature})"
-    exit 1
-  fi
+  [ "$leaf" = "Authority=$want" ] || { echo "::error::$1 is not signed by $want (${leaf:-no signature})"; exit 1; }
 }
 gatekeeper() {  # Gatekeeper must accept it as notarized Developer ID code, not just signed code.
   local out status=0
