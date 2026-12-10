@@ -103,7 +103,9 @@ jobs:
             cat "$entry"; grep -qx 'Name=Takeoff Pal' "$entry"; grep -qx 'Icon=takeoffpal' "$entry"
             test -s "$HOME/.local/share/icons/hicolor/scalable/apps/takeoffpal.svg"
             sudo apt-get install -y -qq libglib2.0-bin > /dev/null
-            export DISPLAY=:99; shown() { xdotool search --onlyvisible --name 'Takeoff Pal' | grep -q .; }
+            # the app window's title is the name plus invisible marks; "Takeoff Pal could not start" is not it
+            export DISPLAY=:99
+            shown() { xdotool search --onlyvisible --name 'Takeoff Pal' getwindowname %@ | LC_ALL=C grep -x 'Takeoff Pal[^ -~]*'; }
             if shown; then echo "::error::a Takeoff Pal window is left from the step above"; exit 1; fi
             gio launch "$entry"
             for _ in $(seq 1 90); do shown && break; sleep 2; done
