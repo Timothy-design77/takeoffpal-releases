@@ -152,3 +152,9 @@ jobs:
     uses: ./.github/workflows/mac-dmg.yml
     with:
       tag: ${{ needs.draft.outputs.tag }}
+    secrets:  # only the Apple ones; while none is set the DMG stays unsigned
+      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+      APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}

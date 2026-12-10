@@ -1,110 +1,100 @@
-#!/bin/sh
-# Sign TakeoffPal.app or notarize and staple the DMG with Tim's Developer ID.
-# Called from mac-dmg.yml only when the Apple repository secrets are all set.
-# Never print secret values. Never use set -x.
-set -eu
-set -o pipefail
+#!/usr/bin/env bash
+# mac-dmg.yml: sign-and-notarize-mac.sh <folder holding TakeoffPal.app> <dmg to make>
+# With all five APPLE_* secrets set, signs every Mach-O in the app and then the app with the Developer ID that
+# signing-policy.json names (signer and apple_team_id), makes and signs the DMG, notarizes and staples it, and fails unless
+# check-mac-dmg.sh (Ship's own Mac check) accepts the result. With none of them set, makes the same unsigned DMG as
+# before. With only some of them set it fails, so a typo in one secret can never ship an unsigned DMG as if it were
+# signed. Secret values are never printed; the keychain and key files live only in $RUNNER_TEMP/apple, deleted on exit.
+set -euo pipefail
+folder=$1 dmg=$2
+app="$folder/TakeoffPal.app"
+here="$(cd "$(dirname "$0")" && pwd)"
+entitlements="$here/macos-entitlements.plist"
 
-usage() {
-  echo "usage: $0 app <TakeoffPal.app> | dmg <TakeoffPal-Mac-arm64.dmg>" >&2
-  exit 2
+make_dmg() {
+  ln -s /Applications "$folder/Applications"
+  hdiutil create -volname TakeoffPal -srcfolder "$folder" -ov -format UDZO "$dmg"
 }
 
-[ "${1:-}" = app ] || [ "${1:-}" = dmg ] || usage
-[ -n "${2:-}" ] || usage
-TARGET=$2
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ENTITLEMENTS="$ROOT/macos-entitlements.plist"
-
-need() {
-  eval "val=\${$1:-}"
-  [ -n "$val" ] || { echo "missing \$$1" >&2; exit 1; }
-}
-
-need APPLE_DEVELOPER_ID_P12
-need APPLE_DEVELOPER_ID_P12_PASSWORD
-need APPLE_API_KEY
-need APPLE_API_KEY_ID
-need APPLE_API_ISSUER
-
-WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/takeoffpal-sign.XXXXXX")
-KEYCHAIN="$WORKDIR/build.keychain-db"
-KEYCHAIN_PW=
-cleanup() {
-  if [ -n "${KEYCHAIN_PW:-}" ] && [ -f "$KEYCHAIN" ]; then
-    security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR"
-}
-trap cleanup EXIT INT TERM
-
-chmod 700 "$WORKDIR"
-# The secret is the base64 of the .p12 bytes.
-printf '%s' "$APPLE_DEVELOPER_ID_P12" | base64 --decode > "$WORKDIR/cert.p12"
-chmod 600 "$WORKDIR/cert.p12"
-# The .p8 body, including the PEM header.
-printf '%s' "$APPLE_API_KEY" > "$WORKDIR/AuthKey.p8"
-# Restore a trailing newline if the secret was stored without one (PEM parsers expect it).
-[ -n "$(tail -c1 "$WORKDIR/AuthKey.p8")" ] && printf '\n' >> "$WORKDIR/AuthKey.p8"
-chmod 600 "$WORKDIR/AuthKey.p8"
-
-KEYCHAIN_PW=$(openssl rand -base64 32)
-security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-security set-keychain-settings -lut 21600 "$KEYCHAIN"
-security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
-security import "$WORKDIR/cert.p12" -k "$KEYCHAIN" -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" \
-  -T /usr/bin/codesign -T /usr/bin/security >/dev/null
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
-# Put the build keychain first without dropping the runner's default keychains.
-OLD_KEYCHAINS=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
-security list-keychains -d user -s "$KEYCHAIN" $OLD_KEYCHAINS
-security default-keychain -s "$KEYCHAIN"
-
-IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/{print $2; exit}')
-[ -n "$IDENTITY" ] || { echo "no Developer ID Application identity in the imported certificate" >&2; exit 1; }
-echo "Using codesign identity: $IDENTITY"
-
-sign_macho() {
-  app=$1
-  # Deepest Mach-O files first, then the .app bundle. The launcher may be a shell script (not Mach-O).
-  find "$app" -type f ! -name '.*' -print0 | while IFS= read -r -d '' f; do
-    case "$(file -b "$f")" in
-      *Mach-O*) printf '%s\n' "$f" ;;
-    esac
-  done | awk '{print length($0), $0}' | sort -nr | cut -d' ' -f2- | while IFS= read -r bin; do
-    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$bin"
-  done
-  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$app"
-}
-
-if [ "$1" = app ]; then
-  [ -d "$TARGET" ] || { echo "not an app bundle: $TARGET" >&2; exit 1; }
-  sign_macho "$TARGET"
-  codesign --verify --deep --strict --verbose=2 "$TARGET"
-  echo "signed app: $TARGET"
+missing="" present=""
+for name in APPLE_DEVELOPER_ID_P12 APPLE_DEVELOPER_ID_P12_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+  if [ -n "${!name:-}" ]; then present="$present $name"; else missing="$missing $name"; fi
+done
+if [ -z "$present" ]; then
+  echo "::notice::The DMG is unsigned: no Apple signing secrets are set."
+  make_dmg
   exit 0
 fi
+if [ -n "$missing" ]; then
+  echo "::error::Some Apple signing secrets are set but these are not:$missing. Set all five or none."
+  exit 1
+fi
+# Only "Developer ID Application: <signer> (<apple_team_id>)" from signing-policy.json (APPLE_POLICY: tests only).
+policy() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' \
+  "${APPLE_POLICY:-$here/signing-policy.json}" "$1"; }
+signer="$(policy signer)" team="$(policy apple_team_id)"
+[[ -n "$signer" && $team =~ ^[A-Z0-9]{10}$ ]] \
+  || { echo "::error::Record the LLC's 10-character apple_team_id in signing-policy.json before signing"; exit 1; }
+want="Developer ID Application: $signer ($team)"
 
-[ -f "$TARGET" ] || { echo "not a DMG: $TARGET" >&2; exit 1; }
-codesign --force --timestamp --sign "$IDENTITY" "$TARGET"
-xcrun notarytool submit "$TARGET" --key "$WORKDIR/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" \
-  --issuer "$APPLE_API_ISSUER" --wait
-xcrun stapler staple "$TARGET"
-codesign --verify --deep --strict --verbose=2 "$TARGET"
-spctl -a -vvv --type open --context context:primary-signature "$TARGET"
-xcrun stapler validate "$TARGET"
-# Confirm the app inside the stapled DMG is accepted for execution.
-MOUNT=$(hdiutil attach -nobrowse -readonly -mountrandom /tmp "$TARGET" | awk -F'\t' '/\/tmp\//{print $NF; exit}')
-[ -n "$MOUNT" ] || { echo "failed to mount $TARGET" >&2; exit 1; }
-detach() { hdiutil detach "$MOUNT" -quiet || hdiutil detach "$MOUNT" -force -quiet || true; }
-trap 'detach; cleanup' EXIT INT TERM
-APP=
-for cand in "$MOUNT"/TakeoffPal.app "$MOUNT"/*.app; do
-  if [ -d "$cand" ]; then APP=$cand; break; fi
+# A keychain only this run uses, under a password made here; the .p12 is deleted as soon as it is imported.
+work="$RUNNER_TEMP/apple" keychain="$RUNNER_TEMP/apple/signing.keychain-db"
+mkdir -m 700 "$work"
+trap 'security delete-keychain "$keychain" > /dev/null 2>&1 || true; rm -rf "$work"' EXIT
+(umask 077
+  printf '%s' "$APPLE_DEVELOPER_ID_P12" | base64 --decode > "$work/developer-id.p12"
+  printf '%s\n' "$APPLE_API_KEY" > "$work/api-key.p8")
+keychain_password="$(openssl rand -hex 32)"
+security create-keychain -p "$keychain_password" "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
+security unlock-keychain -p "$keychain_password" "$keychain"
+security import "$work/developer-id.p12" -k "$keychain" -f pkcs12 -P "$APPLE_DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign \
+  > /dev/null
+rm "$work/developer-id.p12"
+security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+security list-keychains -d user -s "$keychain"
+# A personal certificate, another name or another team is refused.
+identity=""
+while IFS= read -r row; do
+  if [[ $row =~ ^\ *[0-9]+\)\ ([0-9A-F]{40})\ \"(.*)\"$ ]] && [ "${BASH_REMATCH[2]}" = "$want" ]; then
+    identity="${BASH_REMATCH[1]}"
+    break
+  fi
+done <<< "$(security find-identity -v -p codesigning "$keychain")"
+[ -n "$identity" ] || { echo "::error::APPLE_DEVELOPER_ID_P12 holds no valid identity named \"$want\""; exit 1; }
+echo "Signing as $want"
+
+# Inside-out: every Mach-O in the app, deepest first, then the app (the launcher may be a shell script, not Mach-O).
+# codesign rewrites each Mach-O it signs, and Estimator's release gate requires the bundle to match its
+# build-manifest.json: check the pristine bundle, record what gets signed, refresh exactly those entries, then seal.
+bundle="$app/Contents/Resources/bundle"
+python3 -I "$here/mac-manifest.py" check "$bundle"
+: > "$work/signed.txt"
+sign() { codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
+find "$app/Contents" -type f | awk -F/ '{print NF "\t" $0}' | sort -rn | cut -f2- | while IFS= read -r file; do
+  if [[ "$(file -b "$file")" == Mach-O* ]]; then
+    sign --entitlements "$entitlements" "$file"
+    printf '%s\n' "$file" >> "$work/signed.txt"
+  fi
 done
-[ -n "$APP" ] || { echo "no .app in $TARGET" >&2; exit 1; }
-codesign --verify --deep --strict --verbose=2 "$APP"
-spctl -a -vvv --type exec "$APP"
-detach
-trap cleanup EXIT INT TERM
-echo "notarized and stapled: $TARGET"
+python3 -I "$here/mac-manifest.py" refresh "$bundle" "$work/signed.txt"
+sign --entitlements "$entitlements" "$app"
+
+make_dmg
+codesign --force --timestamp --sign "$identity" "$dmg"
+
+notary() { xcrun notarytool "$@" --key "$work/api-key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"; }
+notary submit "$dmg" --wait --timeout 40m --output-format plist > "$work/notary.plist" || true
+status="$(plutil -extract status raw -o - "$work/notary.plist" 2> /dev/null || true)"
+id="$(plutil -extract id raw -o - "$work/notary.plist" 2> /dev/null || true)"
+echo "Notary submission ${id:-(none)}: ${status:-no answer}"
+if [ "$status" != Accepted ]; then
+  [ -z "$id" ] || notary log "$id" || true
+  echo "::error::The notary service did not accept the DMG (${status:-no answer})"
+  exit 1
+fi
+xcrun stapler staple "$dmg"
+
+# Check what ships exactly as Ship will: the stapled DMG, and the app as it comes out of it.
+bash "$here/check-mac-dmg.sh" "$dmg"
+echo "Signed, notarized and stapled: $dmg"

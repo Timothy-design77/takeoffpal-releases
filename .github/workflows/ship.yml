@@ -67,38 +67,24 @@ jobs:
           cd "$RUNNER_TEMP/in"
           "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
 
-      - name: When latest.json names mac, the DMG must be signed and stapled
+      - name: Mac gate - signing-policy.json and the DMG decide; a signed DMG must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          note="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]; .name == "latest.json")')"
-          if [ "$note" = false ]; then
-            echo "No update note in the draft; unsigned Mac DMG is allowed"
-            exit 0
+          set -euo pipefail
+          rule="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["mac"])' .github/signing-policy.json)"
+          case "$rule" in required|optional) ;; *) echo "::error::signing-policy.json mac is '$rule'"; exit 1 ;; esac
+          dmg="$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
+          signed=1
+          if ! probe="$(codesign -dv "$dmg" 2>&1)"; then
+            [[ $probe == *"code object is not signed at all"* ]] || { echo "$probe"; echo "::error::codesign cannot read the DMG's signature"; exit 1; }
+            signed=0
           fi
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -p TakeoffPal-Mac-arm64.dmg.sha256 -D "$RUNNER_TEMP/note"
-          python3 -I - "$RUNNER_TEMP/note" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
-          import json, sys
-          from pathlib import Path
-          folder, repo, tag = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-          note = json.loads((folder / "latest.json").read_text())
-          mac = note.get("mac")
-          if not mac:
-              print("latest.json has no mac key; unsigned Mac DMG is allowed")
-              (folder / "need-sign").write_text("0\n")
-              raise SystemExit(0)
-          url = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
-          assert mac["url"].lower() == url.lower(), f"latest.json mac url {mac['url']!r} is not {url}"
-          sha = (folder / "TakeoffPal-Mac-arm64.dmg.sha256").read_text().split()[0]
-          assert mac["sha256"].lower() == sha.lower(), f"latest.json mac sha256 {mac['sha256']!r} is not {sha}"
-          (folder / "need-sign").write_text("1\n")
-          EOF
-          if [ "$(cat "$RUNNER_TEMP/note/need-sign")" = 1 ]; then
-            codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-            spctl -a -vvv --type open --context context:primary-signature "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
-            xcrun stapler validate "$RUNNER_TEMP/in/TakeoffPal-Mac-arm64.dmg"
+          if [ "$signed" = 1 ]; then
+            bash .github/check-mac-dmg.sh "$dmg"
+          elif [ "$rule" = optional ]; then
+            echo "Unsigned Mac DMG allowed: signing-policy.json mac is optional (publish then refuses a mac update note)"
+          else
+            echo "::error::signing-policy.json requires a signed Mac DMG"; exit 1
           fi
       - name: Estimator at combo/v5.2.0
         env:
@@ -184,7 +170,9 @@ jobs:
           assert w["url"].lower() == url.lower(), f"latest.json windows url {w['url']!r} is not {url}"
           sha = open(f"{d}/TakeoffPal-Setup.exe.sha256").read().split()[0]
           assert w["sha256"].lower() == sha.lower(), f"latest.json windows sha256 {w['sha256']!r} is not {sha}"
-          if "mac" in note:
+          if "mac" in note:  # only a DMG the check job verified as signed: under "required" it verified every DMG
+              policy = json.load(open(".github/signing-policy.json"))
+              assert policy["mac"] == "required", 'latest.json names mac, but signing-policy.json mac is not "required"'
               m = note["mac"]
               murl = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
               assert m["url"].lower() == murl.lower(), f"latest.json mac url {m['url']!r} is not {murl}"
