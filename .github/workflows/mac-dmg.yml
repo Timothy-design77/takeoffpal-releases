@@ -72,4 +72,4 @@ jobs:
             || { echo "::error::$TAG is no longer a draft holding the zip this run used"; exit 1; }
           cd "$RUNNER_TEMP/out" && shasum -a 256 TakeoffPal-Mac-arm64.dmg > TakeoffPal-Mac-arm64.dmg.sha256
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256
-          while read -r path name; do gh api -X DELETE "$path"; done < "$RUNNER_TEMP/zip-assets"
+          while read -r path _; do gh api -X DELETE "$path"; done < "$RUNNER_TEMP/zip-assets"
