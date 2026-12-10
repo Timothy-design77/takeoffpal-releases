@@ -59,16 +59,9 @@ function Uninstall {
 }
 # HTTP status of a GET, without throwing on 4xx.
 function Status($app, [string]$path) { (Invoke-WebRequest "$($app.Origin)$path" -Headers @{ 'x-estimator-session' = $app.Token } -SkipHttpErrorCheck).StatusCode }
-# A headless Edge screenshot of the app's page with its session, saved in the proof folder.
-function Shot($app, [string]$name) {
-    $png = Join-Path $proof $name
-    $edge = Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" -PassThru -ArgumentList '--headless', '--disable-gpu',
-        "--user-data-dir=`"$env:RUNNER_TEMP\edge`"", '--window-size=1440,900', '--virtual-time-budget=10000', "--screenshot=`"$png`"",
-        "`"$($app.Origin)/#session=$($app.Token)`""
-    if (-not (Wait { $edge.HasExited } 90)) { $edge.Kill($true) }
-    Check "screenshot $name" (Test-Path $png) $png
-}
 function Finish {
+    Running | Stop-Process -Force -EA SilentlyContinue  # a launch that failed may have left the app running, its log locked
+    $null = Wait { (Running).Count -eq 0 } 30
     $logs = Join-Path $proof 'logs'
     $null = New-Item -ItemType Directory -Force $logs
     Get-ChildItem (Join-Path $data 'logs') -Recurse -File -EA SilentlyContinue | ForEach-Object {
@@ -106,8 +99,9 @@ Get-Process | Where-Object { $_.MainWindowTitle -like '*Takeoff Pal*' } | ForEac
 Running | Stop-Process -Force
 Check 'Estimator closed' (Wait { (Running).Count -eq 0 } 30)
 
-# The license gate: locked with no key, then the key opens it (expect open) or is refused (expect locked).
-# Each screenshot ends its launch, in case the page closes the app when headless Edge exits.
+# One launch: the license gate (locked with no key, then the key opens it, or is refused under expect locked), the
+# built-in library, and a job saved to the default folder (steps 6 and 9: uninstall then keeps it and the settings).
+$job = $null; $id = $null; $app = $null
 try {
     $app = Start-Estimator
     # The Beta Agreement comes first: until Agree nothing reaches Takeoff Pal, and the license is not even asked.
@@ -117,34 +111,26 @@ try {
     $gate = Api $app GET '/api/v1/license'
     Check 'locked before a key (no_key)' ($gate.allowed -eq $false -and $gate.reason -eq 'no_key') "allowed $($gate.allowed), $($gate.reason)"
     Check 'the gate holds: library answers 402' ((Status $app '/api/v1/library/items') -eq 402)
-    Shot $app 'gate-before-key.png'
-    Stop-Estimator $app
-    $app = Start-Estimator
+    # The agreement must hold across a restart: expect open proves it after the reinstall, expect locked here.
+    if ($expect -eq 'locked') { Stop-Estimator $app; $app = Start-Estimator }
     $license = Api $app POST '/api/v1/license' @{ key = $beta }
     if ($expect -eq 'locked') {
         Check 'the key is refused (bad_key or not_paid)' ($license.allowed -eq $false -and $license.reason -in 'bad_key', 'not_paid') "allowed $($license.allowed), $($license.reason)"
         Check 'still locked: library answers 402' ((Status $app '/api/v1/library/items') -eq 402)
     } else {
         Check 'the key opens TakeoffPal' ($license.allowed -eq $true) "allowed $($license.allowed), $($license.reason)"
+        $items = Api $app GET '/api/v1/library/items'
+        $source = (Api $app GET '/api/v1/session').catalog_source
+        # Each build locks the library afresh (new bytes every time), so check it is locked, not its hash.
+        $csv = -join [char[]]([IO.File]::ReadAllBytes((Join-Path (Version)[0].FullName 'app\src\estimator\costing\library.csv'))[0..7])
+        Check 'built-in library connected on a fresh user, no picker' ($items.items.Count -eq 1903 -and $csv -ceq "TPLOCK1`n" -and $source.licence_note -eq $items.licence_note -and $source.licence_note -like '*2026 TakeoffPal*') "$($items.items.Count) items, locked $($csv -ceq "TPLOCK1`n"), $($source.licence_note)"
+        $id = (Api $app POST '/api/v1/project/create' @{ name = 'Install test' }).project_id
+        $job = Join-Path $jobs 'Install test.sqlite'
     }
-    Shot $app 'gate-after-key.png'
-    Stop-Estimator $app
-} catch { Check 'license gate test ran' $false "$_" }
+} catch { Check 'license gate and job test ran' $false "$_" }
+if ($app) { Stop-Estimator $app }
 if ($expect -eq 'locked') { Finish; return }
 
-# Steps 6 and 9: a job saved to the default folder, then uninstall keeps it and the settings.
-$job = $null; $id = $null
-try {
-    $app = Start-Estimator
-    $items = Api $app GET '/api/v1/library/items'
-    $source = (Api $app GET '/api/v1/session').catalog_source
-    # Each build locks the library afresh (new bytes every time), so check it is locked, not its hash.
-    $csv = -join [char[]]([IO.File]::ReadAllBytes((Join-Path (Version)[0].FullName 'app\src\estimator\costing\library.csv'))[0..7])
-    Check 'built-in library connected on a fresh user, no picker' ($items.items.Count -eq 1903 -and $csv -ceq "TPLOCK1`n" -and $source.licence_note -eq $items.licence_note -and $source.licence_note -like '*2026 TakeoffPal*') "$($items.items.Count) items, locked $($csv -ceq "TPLOCK1`n"), $($source.licence_note)"
-    $id = (Api $app POST '/api/v1/project/create' @{ name = 'Install test' }).project_id
-    Stop-Estimator $app
-    $job = Join-Path $jobs 'Install test.sqlite'
-} catch { Write-Host $_ }
 Check 'a job is saved in Estimator Projects' ($job -and (Test-Path $job)) $(if ($job -and (Test-Path $job)) { Snapshot $job })
 $before = if ($job -and (Test-Path $job)) { Snapshot $job } else { 'none' }
 $settings = @(Get-ChildItem $data -Recurse -File -EA SilentlyContinue).Count
@@ -162,6 +148,8 @@ try {
     $app = Start-Estimator
     $reopened = Api $app GET '/api/v1/license'
     Check 'the saved key opens TakeoffPal after reinstall' ($reopened.allowed -eq $true) "allowed $($reopened.allowed), $($reopened.reason)"
+    $count = try { @((Api $app GET '/api/v1/library/items').items).Count } catch { "error: $_" }
+    Check 'built-in library connected at the next start with the saved key' ($count -eq 1903) "$count items"
     $opened = (Api $app POST '/api/v1/project/open' @{ path = $job }).project_id
     Stop-Estimator $app
 } catch { $opened = "error: $_" }
