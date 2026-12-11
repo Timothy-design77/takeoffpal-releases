@@ -24,6 +24,8 @@ def web_touched(path):
 
 def problems(tag, platform, installer, records):
     record_path = records / tag / f'{platform}.json'
+    if record_path.is_symlink() or record_path.parent.is_symlink():
+        return [f'{record_path} is a link, not this release\'s own record']
     try:
         record = json.loads(record_path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as e:
@@ -56,9 +58,10 @@ def problems(tag, platform, installer, records):
             continue
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
-        shot = record_path.parent / str(step.get('screenshot') or '?')
-        if not shot.is_file() or shot.stat().st_size == 0:
-            out.append(f'step {name} screenshot {shot} is missing or empty')
+        file = step.get('screenshot')  # a plain file of this release's own folder, never a path out of it or a link
+        shot = record_path.parent / file if isinstance(file, str) and file.strip() and not set('/\\') & set(file) else None
+        if shot is None or shot.is_symlink() or not shot.is_file() or shot.stat().st_size == 0:
+            out.append(f'step {name} screenshot {file!r} is missing, empty or not a file in {record_path.parent}')
     return out
 
 

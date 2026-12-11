@@ -101,10 +101,37 @@ class E2ERecord(unittest.TestCase):
             with self.subTest(missing_step=name):
                 self.record(steps={k: v for k, v in steps.items() if k != name})
                 self.assertIn(f'step {name} is missing', self.ship(f'a missing {name}: refused', 1, new))
-        self.record(fresh_install=False, result='fail', machine='')
-        self.ship('not fresh, failed, no machine: refused', 1, new)
-        self.record(tester=True)
-        self.assertIn('tester is missing', self.ship('tester not text: refused', 1, new))
+        for label, override, text in (('not fresh', {'fresh_install': False}, 'fresh_install is not true'),
+                                      ('failed overall', {'result': 'fail'}, "result is 'fail'"),
+                                      ('no machine', {'machine': ''}, 'machine is missing'),
+                                      ('blank tester', {'tester': ' '}, 'tester is missing'),
+                                      ('tester not text', {'tester': True}, 'tester is missing'),
+                                      ('no date', {'date': None}, 'date is missing')):
+            with self.subTest(label):
+                self.record(**override)
+                self.assertIn(text, self.ship(f'{label}: refused', 1, new))
+
+    def test_evidence_must_be_this_release_own_files(self):
+        new = 'a' * 40
+        folder = self.record()
+        steps = json.loads((folder / 'macos.json').read_text())['steps']
+        (folder.parent / 'README.md').write_text('not a screenshot')
+        (folder.parent / 'v5.2.9').mkdir()
+        (folder.parent / 'v5.2.9/macos-open.png').write_bytes(b'png')
+        for file in ('../README.md', '../v5.2.9/macos-open.png', '', '.'):
+            with self.subTest(screenshot=file):
+                self.record(steps={**steps, 'open': {'result': 'pass', 'screenshot': file}})
+                self.assertIn('step open screenshot', self.ship(f'screenshot {file!r}: refused', 1, new))
+        self.record()
+        (folder / 'macos-open.png').unlink()
+        (folder / 'macos-open.png').symlink_to('macos-install.png')
+        self.assertIn('step open screenshot', self.ship('a screenshot that is a link: refused', 1, new))
+        shutil.rmtree(folder.parent / 'v5.2.9')
+        self.record()
+        folder.rename(folder.parent / 'v5.2.9')  # a complete passing record, but of another tag
+        self.assertIn('no readable E2E record', self.ship('only another tag has a record: refused', 1, new))
+        folder.symlink_to('v5.2.9')
+        self.assertIn('is a link', self.ship('this tag is a link to another tag\'s record: refused', 1, new))
 
     def test_build_manifest_is_required(self):
         self.record()

@@ -240,7 +240,7 @@ jobs:
               assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
           EOF
           fi
-          # the tag carries the verified commit, so the next Ship compares against this build, not editable notes;
+          # the tag carries the verified commit, a record of what was shipped that editable notes cannot change;
           # dated by its commit, so a re-run makes the same tag object and its push is a no-op
           GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" git -c user.name=Ship -c user.email=ship@users.noreply.github.com \
             tag -a "$TAG" -m "Estimator $(cat "$RUNNER_TEMP/commit")"
