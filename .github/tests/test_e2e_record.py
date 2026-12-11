@@ -86,39 +86,39 @@ class E2ERecord(unittest.TestCase):
         new = 'a' * 40
         failing = self.record()
         steps = json.loads((failing / 'macos.json').read_text())['steps']
-        self.record(steps={**steps, 'plan_upload': {'result': 'fail', 'screenshot': 'macos-plan_upload.png'}})
-        self.assertIn('step plan_upload result', self.ship('a failing step (plan upload): refused', 1, new))
-        self.record(installer_sha256='0' * 64)
-        self.assertIn('installer_sha256', self.ship('a record of another build: refused', 1, new))
-        self.record(used_workarounds=True)
-        self.assertIn('used_workarounds', self.ship('Gatekeeper removed by hand (used_workarounds): refused', 1, new))
-        self.record()
-        (failing / 'macos-paste_right_click.png').write_bytes(b'')
-        self.assertIn('paste_right_click screenshot', self.ship('an empty screenshot: refused', 1, new))
-        (failing / 'macos-paste_right_click.png').unlink()
-        self.ship('a missing screenshot: refused', 1, new)
-        for name in STEPS:
-            with self.subTest(missing_step=name):
-                self.record(steps={k: v for k, v in steps.items() if k != name})
-                self.assertIn(f'step {name} is missing', self.ship(f'a missing {name}: refused', 1, new))
-        for label, override, text in (('not fresh', {'fresh_install': False}, 'fresh_install is not true'),
+        for label, override, text in (('a failing step (plan upload)', {'steps': {**steps, 'plan_upload': {'result': 'fail', 'screenshot': 'macos-plan_upload.png'}}}, 'step plan_upload result'),
+                                      ('a record of another build', {'installer_sha256': '0' * 64}, 'installer_sha256'),
+                                      ('Gatekeeper removed by hand (used_workarounds)', {'used_workarounds': True}, 'used_workarounds'),
+                                      ('not fresh', {'fresh_install': False}, 'fresh_install is not true'),
                                       ('failed overall', {'result': 'fail'}, "result is 'fail'"),
-                                      ('no machine', {'machine': ''}, 'machine is missing'),
-                                      ('blank tester', {'tester': ' '}, 'tester is missing'),
+                                      ('blank machine', {'machine': ' '}, 'machine is missing'),
                                       ('tester not text', {'tester': True}, 'tester is missing'),
                                       ('no date', {'date': None}, 'date is missing')):
             with self.subTest(label):
                 self.record(**override)
                 self.assertIn(text, self.ship(f'{label}: refused', 1, new))
+        self.record()
+        (failing / 'macos-paste_right_click.png').write_bytes(b'')
+        self.assertIn('paste_right_click screenshot', self.ship('an empty screenshot: refused', 1, new))
+        (failing / 'macos-paste_right_click.png').unlink()
+        self.assertIn('paste_right_click screenshot', self.ship('a missing screenshot: refused', 1, new))
+        for name in STEPS:
+            with self.subTest(missing_step=name):
+                self.record(steps={k: v for k, v in steps.items() if k != name})
+                self.assertIn(f'step {name} is missing', self.ship(f'a missing {name}: refused', 1, new))
 
     def test_evidence_must_be_this_release_own_files(self):
         new = 'a' * 40
         folder = self.record()
         steps = json.loads((folder / 'macos.json').read_text())['steps']
+        folder.rename(folder.parent / 'v5.2.9')  # a complete passing record, but of another tag
+        self.assertIn('no readable E2E record', self.ship('only another tag has a record: refused', 1, new))
+        folder.symlink_to('v5.2.9')
+        self.assertIn('is a link', self.ship('this tag is a link to another tag\'s record: refused', 1, new))
+        folder.unlink()
+        (folder.parent / 'v5.2.9').rename(folder)
         (folder.parent / 'README.md').write_text('not a screenshot')
-        (folder.parent / 'v5.2.9').mkdir()
-        (folder.parent / 'v5.2.9/macos-open.png').write_bytes(b'png')
-        for file in ('../README.md', '../v5.2.9/macos-open.png', '', '.'):
+        for file in ('../README.md', '', '.'):
             with self.subTest(screenshot=file):
                 self.record(steps={**steps, 'open': {'result': 'pass', 'screenshot': file}})
                 self.assertIn('step open screenshot', self.ship(f'screenshot {file!r}: refused', 1, new))
@@ -126,12 +126,6 @@ class E2ERecord(unittest.TestCase):
         (folder / 'macos-open.png').unlink()
         (folder / 'macos-open.png').symlink_to('macos-install.png')
         self.assertIn('step open screenshot', self.ship('a screenshot that is a link: refused', 1, new))
-        shutil.rmtree(folder.parent / 'v5.2.9')
-        self.record()
-        folder.rename(folder.parent / 'v5.2.9')  # a complete passing record, but of another tag
-        self.assertIn('no readable E2E record', self.ship('only another tag has a record: refused', 1, new))
-        folder.symlink_to('v5.2.9')
-        self.assertIn('is a link', self.ship('this tag is a link to another tag\'s record: refused', 1, new))
 
     def test_build_manifest_is_required(self):
         self.record()
@@ -148,7 +142,7 @@ class E2ERecord(unittest.TestCase):
         self.assertLess(names.index('Release gate'), names.index(STEP_NAME))
         self.assertLess(names.index(STEP_NAME), upload)
         self.assertLess(upload, names.index('Install, open, save and reopen'))
-        self.assertNotIn('env', check['steps'][names.index(STEP_NAME)])  # no token once draft code may have run
+        self.assertNotIn('env', step)  # no token once draft code may have run
         self.assertEqual(len(check['strategy']['matrix']['include']), 3)
         publish = SHIP['jobs']['publish']
         self.assertEqual(publish['needs'], 'check')

@@ -1,6 +1,6 @@
 """Ship requires a fresh, customer-style E2E record for the exact installer on every desktop platform.
 
-  python -I .github/check-e2e-record.py <tag> <windows|macos|linux> <installer> <unused changed-paths file> <records dir>
+  python -I .github/check-e2e-record.py <tag> <windows|macos|linux> <installer> <records dir>
   python -I check-e2e-record.py <tree hash of site/> web - <changed-paths file> e2e   (Estimator's site PRs)
 
 The web gate remains change-scoped. Exit 0 for a passing record (or no relevant web change);
@@ -59,19 +59,22 @@ def problems(tag, platform, installer, records):
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
         file = step.get('screenshot')  # a plain file of this release's own folder, never a path out of it or a link
-        shot = record_path.parent / file if isinstance(file, str) and file.strip() and not set('/\\') & set(file) else None
+        shot = record_path.parent / file if isinstance(file, str) and file.strip() and Path(file).name == file and '\\' not in file else None
         if shot is None or shot.is_symlink() or not shot.is_file() or shot.stat().st_size == 0:
             out.append(f'step {name} screenshot {file!r} is missing, empty or not a file in {record_path.parent}')
     return out
 
 
 def main():
-    tag, platform, installer, changed_file, records = sys.argv[1:]
+    tag, platform, installer, *rest = sys.argv[1:]
     if platform == 'web':
+        changed_file, records = rest
         changed = Path(changed_file).read_text(encoding='utf-8').splitlines()
         if changed != ['ALL'] and not any(web_touched(p) for p in changed):
             print('no front-end change for web, record not required')
             return 0
+    else:
+        [records] = rest
     found = problems(tag, platform, installer, Path(records))
     for line in found:
         print(f'::error::E2E record ({platform}): {line}')

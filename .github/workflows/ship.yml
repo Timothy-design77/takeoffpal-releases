@@ -2,10 +2,10 @@ name: Ship
 # The only way a build becomes the download (Latest). Each installer in the draft release must pass Estimator's
 # ship/release_gate.py on its own system: no readable app source, every app .pyc its commit's source compiled, no private
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
-# built-in library, save a job and reopen it. Every desktop platform also
-# needs a passing record of a real person's fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag ruleset lets only the ship
-# environment's deploy key create tags) and publish the draft as Latest (published releases are immutable), once a fresh
-# download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
+# built-in library, save a job and reopen it. Every desktop platform also needs a passing record of a real person's
+# fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag
+# ruleset lets only the ship environment's deploy key create tags) and publish the draft as Latest (immutable), once a
+# fresh download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
 # Setup.exe signed (windows-sign.yml) must be the LLC's, valid and timestamped; unsigned ships only while signing-policy.json
@@ -107,7 +107,7 @@ jobs:
           new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
           echo "$new" > "$RUNNER_TEMP/verified/commit"
           case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; Linux) platform=linux ;; *) exit 1 ;; esac
-          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" - e2e
+          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" e2e
       - uses: actions/upload-artifact@v4  # before the install test runs the draft's code; publish needs all 3 commits equal
         with:
           name: verified-${{ matrix.os }}
