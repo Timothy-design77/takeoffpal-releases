@@ -38,9 +38,10 @@ jobs:
           PAGES = 'https://timothy-design77.github.io/takeoffpal-releases/'
           LATEST = 'https://github.com/Timothy-design77/takeoffpal-releases/releases/latest/download/'
           WINDOWS, MAC = 'TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg'
-          EXPECTED = {SITE + '/download': {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'},
-                      BETA: {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.AppImage'},
-                      PAGES: {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'}}
+          EXPECTED = {  # each download page: the link attribute its buttons use, and each platform's installer
+              SITE + '/download': ('href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'}),
+              BETA: ('data-href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.AppImage'}),  # gated until accepted
+              PAGES: ('href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'})}
 
           def ask(url, body=None, method=None):
               """(status, text) of one request, retried twice on a network error or a 5xx."""
@@ -62,19 +63,19 @@ jobs:
 
           failed = []
           pages = {}
-          for url in (SITE + '/register', SITE + '/download', BETA, PAGES):
+          for url in (SITE + '/register', *EXPECTED):
               status, pages[url] = ask(url)
               print(f'{url}: {status}')
               if status != 200:
                   failed.append(f'{url} answered {status}')
           linked = set()
-          for page, names in EXPECTED.items():  # each platform's installer by name, from the latest release
+          for page, (attribute, names) in EXPECTED.items():  # each platform's installer by name, from the latest release
               live = re.sub(r'<!--.*?-->', '', pages[page], flags=re.S)  # a commented-out link is no link
-              found = set(re.findall(r'(?:href|data-href)="' + re.escape(LATEST) + r'([\w.-]+)"', live))
+              found = set(re.findall(rf'''(?<![\w-]){attribute}=["']{re.escape(LATEST)}([^"']+)["']''', live))
               linked |= found
               if names - found:
                   failed.append(f'{page} does not link {sorted(names - found)}')
-          for name in sorted(linked | set().union(*EXPECTED.values())):  # each installer once
+          for name in sorted(linked):  # every linked installer once (a missing expected one already failed)
               status, _ = ask(LATEST + name, method='HEAD')
               print(f'{name}: {status}')
               if status != 200:
