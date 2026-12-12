@@ -67,11 +67,14 @@ jobs:
               print(f'{url}: {status}')
               if status != 200:
                   failed.append(f'{url} answered {status}')
+          linked = set()
           for page, names in EXPECTED.items():  # each platform's installer by name, from the latest release
-              linked = set(re.findall(re.escape(LATEST) + r'([\w.-]+)', pages[page]))
-              if names - linked:
-                  failed.append(f'{page} does not link {sorted(names - linked)}')
-          for name in sorted(set().union(*EXPECTED.values())):  # each installer once
+              live = re.sub(r'<!--.*?-->', '', pages[page], flags=re.S)  # a commented-out link is no link
+              found = set(re.findall(r'(?:href|data-href)="' + re.escape(LATEST) + r'([\w.-]+)"', live))
+              linked |= found
+              if names - found:
+                  failed.append(f'{page} does not link {sorted(names - found)}')
+          for name in sorted(linked | set().union(*EXPECTED.values())):  # each installer once
               status, _ = ask(LATEST + name, method='HEAD')
               print(f'{name}: {status}')
               if status != 200:
