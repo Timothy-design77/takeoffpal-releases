@@ -1,10 +1,8 @@
-"""Ship's fresh-install E2E record step (its bash from ship.yml, which runs check-e2e-record.py) on a real git range,
-and publish's recheck of the draft against what check verified, with gh stubbed in publish's; Linux or macOS, no secrets.
+"""Ship's exact desktop E2E record step and publish recheck; the same checker retains the web path gate.
 
   uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
 
-Built from the Dec 10 2026 Mac failure (Gatekeeper had to be removed by hand, right-click paste and plan upload failed):
-a macOS release whose range touches frontend/ with no record is refused. Then each way a record can fall short."""
+Uses temporary files and a stub GitHub CLI; no secrets and no release actions."""
 import hashlib
 import json
 import os
@@ -19,9 +17,10 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 SHIP = yaml.safe_load((REPO / '.github/workflows/ship.yml').read_text())
-STEP_NAME = 'Fresh-install E2E record - a front-end change needs a real person\'s passing record for this platform'
+STEP_NAME = 'Fresh-install E2E record - required for every platform'
 BODY = next(s for s in SHIP['jobs']['check']['steps'] if s.get('name') == STEP_NAME)['run']
-STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
+STEPS = ['download', 'install', 'open', 'sign_in', 'sign_in_return', 'paste_right_click', 'library_ready',
+         'folder_access', 'folder_denied_recovery', 'plan_upload', 'plan_drop', 'estimate_review', 'save_reopen', 'export']
 
 
 class E2ERecord(unittest.TestCase):
@@ -35,50 +34,26 @@ class E2ERecord(unittest.TestCase):
         self.checkout = self.root / 'checkout'
         (self.checkout / '.github').mkdir(parents=True)
         shutil.copy(REPO / '.github/check-e2e-record.py', self.checkout / '.github')
-        self.git('init', '-q')
-        self.git('commit', '-q', '--allow-empty', '-m', 'last Latest')
-        self.prev = self.git('rev-parse', 'HEAD')
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def git(self, *args):
-        est = self.root / 'estimator'
-        est.mkdir(exist_ok=True)
-        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
-               'GIT_COMMITTER_EMAIL': 't@t'}
-        return subprocess.run(['git', '-C', str(est), *args], check=True, capture_output=True, text=True,
-                              env=env).stdout.strip()
-
-    def change(self, *paths):
-        for path in paths:
-            f = self.root / 'estimator' / path
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text('changed')
-            self.git('add', path)
-        self.git('commit', '-q', '-m', 'this draft')
-        return self.git('rev-parse', 'HEAD')
-
-    def record(self, **override):
+    def record(self, platform='macos', **override):
         folder = self.checkout / 'e2e/v5.3.0'
         folder.mkdir(parents=True, exist_ok=True)
         steps = {}
         for name in STEPS:
-            (folder / f'macos-{name}.png').write_bytes(b'png')
-            steps[name] = {'result': 'pass', 'screenshot': f'macos-{name}.png'}
+            (folder / f'{platform}-{name}.png').write_bytes(b'png')
+            steps[name] = {'result': 'pass', 'screenshot': f'{platform}-{name}.png'}
         record = {'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(), 'fresh_install': True,
                   'used_workarounds': False, 'result': 'pass', 'machine': 'MacBook Air M2, new user "fresh"',
                   'tester': 'Codex screen work', 'date': '2026-12-11', 'steps': steps}
         record.update(override)
-        (folder / 'macos.json').write_text(json.dumps(record))
+        (folder / f'{platform}.json').write_text(json.dumps(record))
         return folder
 
-    def ship(self, label, expected, new, prev=None, runner_os='macOS'):
+    def ship(self, label, expected, new, runner_os='macOS'):
         """new: the commit in the build's own build-manifest.json (None: no manifest)."""
-        prev_file = self.root / 'prev'  # the download step's read of the last Latest's tag ('' : no commit there)
-        prev_file.unlink(missing_ok=True)
-        if prev != '':
-            prev_file.write_text((self.prev if prev is None else prev) + '\n')
         shutil.rmtree(self.root / 'gate', ignore_errors=True)
         if new is not None:
             build = self.root / 'gate/squashfs-root'
@@ -93,66 +68,68 @@ class E2ERecord(unittest.TestCase):
         self.assertEqual(result.returncode == 0, expected == 0, out)
         return out
 
-    def test_1_mac_frontend_change_with_no_record_is_refused(self):
-        new = self.change('frontend/src/App.tsx')
-        out = self.ship('macOS, frontend/ changed, no record: refused', 1, new)
-        self.assertIn('no readable E2E record', out)
+    def test_every_desktop_lane_requires_its_own_record(self):
+        new = 'a' * 40
+        self.record()  # A passing record on one OS must never satisfy another.
+        for platform, os_name in (('windows', 'Windows'), ('macos', 'macOS'), ('linux', 'Linux')):
+            with self.subTest(platform=platform):
+                folder = self.checkout / 'e2e/v5.3.0'
+                (folder / f'{platform}.json').unlink(missing_ok=True)
+                out = self.ship(f'{platform}, no record: refused', 1, new, runner_os=os_name)
+                self.assertIn(f'E2E record ({platform}): no readable E2E record', out)
+                self.record(platform)
+                self.assertIn('fresh install passed every step',
+                              self.ship(f'{platform}, passing record: accepted', 0, new, runner_os=os_name))
         self.assertEqual((self.root / 'verified/commit').read_text().strip(), new)
 
     def test_record_falls_short(self):
-        new = self.change('frontend/src/App.tsx')
+        new = 'a' * 40
         failing = self.record()
         steps = json.loads((failing / 'macos.json').read_text())['steps']
-        self.record(steps={**steps, 'plan_upload': {'result': 'fail', 'screenshot': 'macos-plan_upload.png'}})
-        self.assertIn('step plan_upload result', self.ship('a failing step (plan upload): refused', 1, new))
-        self.record(installer_sha256='0' * 64)
-        self.assertIn('installer_sha256', self.ship('a record of another build: refused', 1, new))
-        self.record(used_workarounds=True)
-        self.assertIn('used_workarounds', self.ship('Gatekeeper removed by hand (used_workarounds): refused', 1, new))
+        for label, override, text in (('a failing step (plan upload)', {'steps': {**steps, 'plan_upload': {'result': 'fail', 'screenshot': 'macos-plan_upload.png'}}}, 'step plan_upload result'),
+                                      ('a record of another build', {'installer_sha256': '0' * 64}, 'installer_sha256'),
+                                      ('Gatekeeper removed by hand (used_workarounds)', {'used_workarounds': True}, 'used_workarounds'),
+                                      ('not fresh', {'fresh_install': False}, 'fresh_install is not true'),
+                                      ('failed overall', {'result': 'fail'}, "result is 'fail'"),
+                                      ('blank machine', {'machine': ' '}, 'machine is missing'),
+                                      ('tester not text', {'tester': True}, 'tester is missing'),
+                                      ('no date', {'date': None}, 'date is missing')):
+            with self.subTest(label):
+                self.record(**override)
+                self.assertIn(text, self.ship(f'{label}: refused', 1, new))
         self.record()
         (failing / 'macos-paste_right_click.png').write_bytes(b'')
         self.assertIn('paste_right_click screenshot', self.ship('an empty screenshot: refused', 1, new))
         (failing / 'macos-paste_right_click.png').unlink()
-        self.ship('a missing screenshot: refused', 1, new)
-        self.record(steps={k: v for k, v in steps.items() if k != 'sign_in'})
-        self.assertIn('step sign_in is missing', self.ship('a missing step: refused', 1, new))
-        self.record(fresh_install=False, result='fail', machine='')
-        self.ship('not fresh, failed, no machine: refused', 1, new)
-        self.record(tester=True)
-        self.assertIn('tester is missing', self.ship('tester not text: refused', 1, new))
+        self.assertIn('paste_right_click screenshot', self.ship('a missing screenshot: refused', 1, new))
+        for name in STEPS:
+            with self.subTest(missing_step=name):
+                self.record(steps={k: v for k, v in steps.items() if k != name})
+                self.assertIn(f'step {name} is missing', self.ship(f'a missing {name}: refused', 1, new))
 
-    def test_complete_record_passes(self):
+    def test_evidence_must_be_this_release_own_files(self):
+        new = 'a' * 40
+        folder = self.record()
+        steps = json.loads((folder / 'macos.json').read_text())['steps']
+        folder.rename(folder.parent / 'v5.2.9')  # a complete passing record, but of another tag
+        self.assertIn('no readable E2E record', self.ship('only another tag has a record: refused', 1, new))
+        folder.symlink_to('v5.2.9')
+        self.assertIn('is a link', self.ship('this tag is a link to another tag\'s record: refused', 1, new))
+        folder.unlink()
+        (folder.parent / 'v5.2.9').rename(folder)
+        (folder.parent / 'README.md').write_text('not a screenshot')
+        for file in ('../README.md', '', '.'):
+            with self.subTest(screenshot=file):
+                self.record(steps={**steps, 'open': {'result': 'pass', 'screenshot': file}})
+                self.assertIn('step open screenshot', self.ship(f'screenshot {file!r}: refused', 1, new))
         self.record()
-        out = self.ship('a complete passing record: published', 0, self.change('src/estimator/application/api.py'))
-        self.assertIn('fresh install passed every step', out)
+        (folder / 'macos-open.png').unlink()
+        (folder / 'macos-open.png').symlink_to('macos-install.png')
+        self.assertIn('step open screenshot', self.ship('a screenshot that is a link: refused', 1, new))
 
-    def test_no_frontend_change_needs_no_record(self):
-        out = self.ship('only engine and Windows paths changed: no record needed', 0,
-                        self.change('src/estimator/engine/rules.py', 'scripts/install_windows_app.ps1'))
-        self.assertIn('no front-end change for macos, record not required', out)
-        out = self.ship('the same range on Windows: refused', 1, self.git('rev-parse', 'HEAD'), runner_os='Windows')
-        self.assertIn('E2E record (windows): no readable E2E record', out)
-
-    def test_paths_git_would_quote_or_rename_and_runtime_locks_count(self):
-        out = self.ship('frontend/café.png added (git would quote it): refused', 1, self.change('frontend/café.png'))
-        self.assertIn('E2E record (macos)', out)
-        self.change('frontend/old.ts')
-        self.git('mv', 'frontend/old.ts', 'old.ts')
-        self.git('commit', '-q', '-m', 'moved out of frontend/')
-        self.prev = self.git('rev-parse', 'HEAD~1')
-        self.ship('a file moved out of frontend/: refused', 1, self.git('rev-parse', 'HEAD'))
-        self.prev = self.git('rev-parse', 'HEAD')
-        self.ship('requirements-macos.lock changed (the Qt runtime): refused', 1, self.change('requirements-macos.lock'))
-        out = self.ship('the same range on Linux: no record needed', 0, self.git('rev-parse', 'HEAD'), runner_os='Linux')
-        self.assertIn('no front-end change for linux', out)
-        out = self.ship('frontend/ on Linux, no record: refused', 1, self.change('frontend/x.ts'), runner_os='Linux')
-        self.assertIn('E2E record (linux): no readable E2E record', out)
-
-    def test_unknown_range_means_required(self):
-        new = self.change('README.md')
-        self.ship('last Latest tag names no commit: refused', 1, new, prev='')
-        self.ship('last Latest commit not in the clone: refused', 1, new, prev='a' * 40)
-        self.ship('no build-manifest.json in the gate\'s unpack: refused', 1, None)
+    def test_build_manifest_is_required(self):
+        self.record()
+        self.ship('no build-manifest.json in the gate unpack: refused', 1, None)
 
     def test_ship_runs_it_on_every_leg_before_publish(self):
         check = SHIP['jobs']['check']
@@ -165,7 +142,7 @@ class E2ERecord(unittest.TestCase):
         self.assertLess(names.index('Release gate'), names.index(STEP_NAME))
         self.assertLess(names.index(STEP_NAME), upload)
         self.assertLess(upload, names.index('Install, open, save and reopen'))
-        self.assertNotIn('env', check['steps'][names.index(STEP_NAME)])  # no token once draft code may have run
+        self.assertNotIn('env', step)  # no token once draft code may have run
         self.assertEqual(len(check['strategy']['matrix']['include']), 3)
         publish = SHIP['jobs']['publish']
         self.assertEqual(publish['needs'], 'check')

@@ -2,10 +2,10 @@ name: Ship
 # The only way a build becomes the download (Latest). Each installer in the draft release must pass Estimator's
 # ship/release_gate.py on its own system: no readable app source, every app .pyc its commit's source compiled, no private
 # data or secrets, and a commit on combo/v5.2.0, which merges only after CI. Each must then install, open with the
-# built-in library, save a job and reopen it. An installer whose platform's front end changed since the last Latest also
-# needs a passing record of a real person's fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag ruleset lets only the ship
-# environment's deploy key create tags) and publish the draft as Latest (published releases are immutable), once a fresh
-# download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
+# built-in library, save a job and reopen it. Every desktop platform also needs a passing record of a real person's
+# fresh install of it (.github/check-e2e-record.py, e2e/README.md). Only then does this push the release tag (a tag
+# ruleset lets only the ship environment's deploy key create tags) and publish the draft as Latest (immutable), once a
+# fresh download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
 # Setup.exe signed (windows-sign.yml) must be the LLC's, valid and timestamped; unsigned ships only while signing-policy.json
@@ -67,15 +67,8 @@ jobs:
           fi
           cd "$RUNNER_TEMP/in"
           "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
-          mkdir "$RUNNER_TEMP/verified"  # the files this leg checks, for publish to find again (sha256sum -c format), and the last Latest's Estimator
-          # commit from its tag, which publish writes and the tag ruleset keeps (none: every path counts as touched)
+          mkdir "$RUNNER_TEMP/verified"  # the exact files this leg checks, for publish to verify again
           "$PYTHON" -I -c "import glob, hashlib, os, sys; open(sys.argv[1] + '/verified/sha256', 'w', newline='\n').writelines(hashlib.sha256(open(p, 'rb').read()).hexdigest() + '  ' + os.path.basename(p) + '\n' for d in ('in', 'tgz') for p in glob.glob(f'{sys.argv[1]}/{d}/*'))" "$RUNNER_TEMP"
-          cd "$GITHUB_WORKSPACE"
-          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)"
-          if [ -n "$latest" ] && git fetch -q --depth=1 origin "refs/tags/$latest:refs/tags/$latest" && [ "$(git cat-file -t "refs/tags/$latest")" = tag ]; then
-            git cat-file -p "refs/tags/$latest" | sed -n 's/^Estimator \([0-9a-f]\{40\}\)$/\1/p' | head -n 1 > "$RUNNER_TEMP/prev"
-          fi
-
       - name: Mac gate - signing-policy.json and the DMG decide; a signed DMG must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
         run: |
@@ -108,19 +101,13 @@ jobs:
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
-      - name: Fresh-install E2E record - a front-end change needs a real person's passing record for this platform
-        run: |  # this build's commit from its own build-manifest.json (the gate's unpack); the last Latest's from its tag
+      - name: Fresh-install E2E record - required for every platform
+        run: |  # this build's commit from its own build-manifest.json (the gate's unpack)
           # shellcheck disable=SC2016 # $PLUGINSDIR is a literal folder name in the Windows unpack
           new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
           echo "$new" > "$RUNNER_TEMP/verified/commit"
-          prev="$(cat "$RUNNER_TEMP/prev" 2> /dev/null || true)"
-          changed() { git -C "$RUNNER_TEMP/estimator" -c core.quotePath=false diff --no-renames --name-only "$@"; }
-          if [ -z "$prev" ] || ! changed "$prev" "$new" > "$RUNNER_TEMP/changed.txt"; then  # unknown range: every path
-            echo ALL > "$RUNNER_TEMP/changed.txt"
-          fi
-          echo "Estimator ${prev:-unknown} to $new: $(wc -l < "$RUNNER_TEMP/changed.txt") paths"
-          case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
-          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" e2e
+          case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; Linux) platform=linux ;; *) exit 1 ;; esac
+          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" e2e
       - uses: actions/upload-artifact@v4  # before the install test runs the draft's code; publish needs all 3 commits equal
         with:
           name: verified-${{ matrix.os }}
@@ -253,7 +240,7 @@ jobs:
               assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
           EOF
           fi
-          # the tag carries the verified commit, so the next Ship compares against this build, not editable notes;
+          # the tag carries the verified commit, a record of what was shipped that editable notes cannot change;
           # dated by its commit, so a re-run makes the same tag object and its push is a no-op
           GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" git -c user.name=Ship -c user.email=ship@users.noreply.github.com \
             tag -a "$TAG" -m "Estimator $(cat "$RUNNER_TEMP/commit")"
