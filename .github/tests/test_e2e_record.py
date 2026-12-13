@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 SHIP = yaml.safe_load((REPO / '.github/workflows/ship.yml').read_text())
 STEP_NAME = 'Fresh-install E2E record - a front-end change needs a real person\'s passing record for this platform'
 BODY = next(s for s in SHIP['jobs']['check']['steps'] if s.get('name') == STEP_NAME)['run']
-STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
+STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen', 'bug_report']
 
 
 class E2ERecord(unittest.TestCase):
@@ -66,6 +66,7 @@ class E2ERecord(unittest.TestCase):
         for name in STEPS:
             (folder / f'macos-{name}.png').write_bytes(b'png')
             steps[name] = {'result': 'pass', 'screenshot': f'macos-{name}.png'}
+        steps['bug_report']['report_id'] = 'ab' * 16
         record = {'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(), 'fresh_install': True,
                   'used_workarounds': False, 'result': 'pass', 'machine': 'MacBook Air M2, new user "fresh"',
                   'tester': 'Codex screen work', 'date': '2026-12-11', 'steps': steps}
@@ -121,15 +122,29 @@ class E2ERecord(unittest.TestCase):
         self.record(tester=True)
         self.assertIn('tester is missing', self.ship('tester not text: refused', 1, new))
 
+    def test_receipt_on_every_build(self):
+        new = self.change('src/estimator/engine/rules.py')
+        folder = self.record()
+        steps = json.loads((folder / 'macos.json').read_text())['steps']
+        self.record(steps={k: v for k, v in steps.items() if k != 'bug_report'})
+        self.assertIn('step bug_report is missing', self.ship('no report, engine-only change', 1, new))
+        for value in (None, '', ' ', '201', '20261213-120000-bug', True):
+            steps['bug_report']['report_id'] = value
+            self.record(steps=steps)
+            self.assertIn('report_id', self.ship('no valid server receipt', 1, new))
+        self.record()
+        (folder / 'macos-bug_report.png').unlink()
+        self.assertIn('bug_report screenshot', self.ship('missing receipt screenshot', 1, new))
+
     def test_complete_record_passes(self):
         self.record()
         out = self.ship('a complete passing record: published', 0, self.change('src/estimator/application/api.py'))
         self.assertIn('fresh install passed every step', out)
 
-    def test_no_frontend_change_needs_no_record(self):
-        out = self.ship('only engine and Windows paths changed: no record needed', 0,
+    def test_no_frontend_change_still_needs_a_receipt(self):
+        out = self.ship('only engine and Windows paths changed: receipt needed', 1,
                         self.change('src/estimator/engine/rules.py', 'scripts/install_windows_app.ps1'))
-        self.assertIn('no front-end change for macos, record not required', out)
+        self.assertIn('E2E record (macos): no readable E2E record', out)
         out = self.ship('the same range on Windows: refused', 1, self.git('rev-parse', 'HEAD'), runner_os='Windows')
         self.assertIn('E2E record (windows): no readable E2E record', out)
 
@@ -143,8 +158,8 @@ class E2ERecord(unittest.TestCase):
         self.ship('a file moved out of frontend/: refused', 1, self.git('rev-parse', 'HEAD'))
         self.prev = self.git('rev-parse', 'HEAD')
         self.ship('requirements-macos.lock changed (the Qt runtime): refused', 1, self.change('requirements-macos.lock'))
-        out = self.ship('the same range on Linux: no record needed', 0, self.git('rev-parse', 'HEAD'), runner_os='Linux')
-        self.assertIn('no front-end change for linux', out)
+        out = self.ship('the same range on Linux: receipt needed', 1, self.git('rev-parse', 'HEAD'), runner_os='Linux')
+        self.assertIn('E2E record (linux): no readable E2E record', out)
         out = self.ship('frontend/ on Linux, no record: refused', 1, self.change('frontend/x.ts'), runner_os='Linux')
         self.assertIn('E2E record (linux): no readable E2E record', out)
 
