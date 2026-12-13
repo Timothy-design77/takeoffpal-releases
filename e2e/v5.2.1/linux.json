@@ -11,12 +11,12 @@
     "download": {
       "result": "pass",
       "screenshot": "linux-download.png",
-      "note": "Chrome followed a temporary GitHub draft asset link opened from a local HTML file. The 446,601,720-byte AppImage in Downloads matched the draft SHA-256."
+      "note": "Chrome followed a temporary GitHub draft asset link opened from a local HTML file. The 446,601,720-byte AppImage in Downloads matched the draft SHA-256. The release gate read version 5.2.1 and the source commit above from build-manifest.json inside that AppImage."
     },
     "install": {
       "result": "pass",
       "screenshot": "linux-install.png",
-      "note": "Allowed execution by the owner in File Properties, double-clicked in Downloads and chose Execute."
+      "note": "Allowed execution by the owner in File Properties, double-clicked in Downloads and chose Execute. The beta customer guide at https://takeoffpal-beta.vercel.app/download instructs Linux users to make the AppImage executable and run it. This test covers the draft AppImage directly."
     },
     "open": {
       "result": "pass",
