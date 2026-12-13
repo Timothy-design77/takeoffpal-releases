@@ -1,5 +1,5 @@
 name: Build
-# The three installers of one Estimator r/app-release commit, into a draft release tagged build-<commit8>. Started by
+# The three installers of one Estimator combo/v5.2.0 commit, into a draft release tagged build-<commit8>. Started by
 # Estimator's Installers workflow after each merge into r/app-release (workflow_dispatch, main's copy of this file, so
 # the ship environment's read key is allowed). Publishes nothing: give the draft its public tag, plain v<version>
 # (gh release edit build-<commit8> --tag v5.x.y), then run Ship as before.
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Estimator commit on r/app-release (40 characters)
+        description: Estimator commit on combo/v5.2.0 (40 characters)
         required: true
 
 permissions:
@@ -32,7 +32,7 @@ jobs:
     outputs:
       version: ${{ steps.estimator.outputs.version }}
     steps: &steps  # the Windows job runs these same steps
-      - name: Estimator at the commit, which must be on r/app-release
+      - name: Estimator at the commit, which must be on combo/v5.2.0
         id: estimator
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -41,7 +41,7 @@ jobs:
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git clone -q -c core.autocrlf=false --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
           git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
           git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
@@ -140,7 +140,7 @@ jobs:
             test "$draft" = true
           else
             gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --title "Takeoff Pal $VERSION (build ${COMMIT:0:8})" \
-              --notes "Estimator $COMMIT (r/app-release)"
+              --notes "Estimator $COMMIT (combo/v5.2.0)"
           fi
           gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/files/*
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

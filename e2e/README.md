@@ -51,6 +51,6 @@ preview, `https://...`) replaces `installer_sha256`, `fresh_install` means a new
 real browser on that preview, are:
 
 - `open_preview`: the home page and every changed page.
-- `sign_up`: the real sign-up form, then the confirm email's link.
+- `sign_up`: the real sign-up form shows "Thanks, we got your registration" (lead-only sign-up, Tim Dec 12 2026 10:23 PM CT; no key email).
 - `accept_terms`: the terms as a customer accepts them.
-- `download`: the download link a customer gets starts the download.
+- `download`: a Download button on /download starts the download (not tied to sign-up).
