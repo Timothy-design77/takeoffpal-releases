@@ -1,7 +1,6 @@
 # Fresh-install E2E records
 
-Ship publishes an installer whose platform's front end changed since the last Latest release only with a passing
-record here (`.github/check-e2e-record.py` lists which Estimator paths count for which platform). A real person, or a
+Ship requires a passing record for every desktop build, including changes outside the front end. A real person, or a
 screen-work session on a real machine, installs the exact draft installer as a new customer would and records it.
 
 One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it:
@@ -27,11 +26,15 @@ e2e/v5.3.0/macos-download.png ...
     "sign_in": {"result": "pass", "screenshot": "macos-sign_in.png"},
     "paste_right_click": {"result": "pass", "screenshot": "macos-paste_right_click.png"},
     "plan_upload": {"result": "pass", "screenshot": "macos-plan_upload.png"},
-    "save_reopen": {"result": "pass", "screenshot": "macos-save_reopen.png"}
+    "save_reopen": {"result": "pass", "screenshot": "macos-save_reopen.png"},
+    "bug_report": {"result": "pass", "screenshot": "macos-bug_report.png", "report_id": "<server receipt>"}
   }
 }
 ```
 
+- `bug_report`: accept the terms and usage consent, then send a test bug from this exact installation. Save a
+  screenshot of the receipt and copy its 32 lowercase hexadecimal characters into `report_id`. A local folder name,
+  a queued copy or a status without a receipt does not count.
 - `download`: the exact draft installer (Latest is still the old build), in a browser on the fresh machine, so the
   system treats it as a customer's download (on a Mac, quarantine applies).
 - `install` and `open`: only what the install page tells a customer to do. Any Terminal command, `xattr`, right-click

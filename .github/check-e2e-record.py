@@ -1,15 +1,16 @@
-"""Ship's fresh-install E2E gate: a front-end change publishes on a platform only with a passing record of a real person
+"""Ship's fresh-install E2E gate: each desktop build needs a passing record of a real person
 installing this exact installer on a fresh machine and using it as a customer would (e2e/README.md).
 
   python -I .github/check-e2e-record.py <tag> <windows|macos|linux> <installer> <changed-paths file> <records dir>
   python -I check-e2e-record.py <tree hash of site/> web - <changed-paths file> e2e   (Estimator's site PRs)
 
 The changed-paths file lists the Estimator paths changed since the last Latest release (or by the site PR), one per
-line, or just ALL when that range is unknown (fail closed: every platform is touched). Exit 0: no front-end change for this platform, or
+line, or just ALL when that range is unknown (fail closed: every platform is touched). Exit 0: no web front-end change for a web check, or
 a complete passing record; exit 1 with one line per problem otherwise."""
 import fnmatch
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ FRONTEND = {  # Estimator paths a customer sees on each platform; a trailing / i
     'web': ['site/*.html', 'site/*.css', 'site/site.js', 'site/assets/', 'site/vercel.json', 'site/.vercelignore',
             'site/api/_pages.py', 'site/api/_signup_page.py', 'site/api/register.py', 'site/api/_microcopy.json'],
 }
-STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
+STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen', 'bug_report']
 WEB_STEPS = ['open_preview', 'sign_up', 'accept_terms', 'download']
 
 
@@ -65,6 +66,8 @@ def problems(tag, platform, installer, records):
             continue
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
+        if name == 'bug_report' and not re.fullmatch('[0-9a-f]{32}', str(step.get('report_id', ''))):
+            out.append('step bug_report needs the server report_id shown on this installer')
         shot = record_path.parent / str(step.get('screenshot') or '?')
         if not shot.is_file() or shot.stat().st_size == 0:
             out.append(f'step {name} screenshot {shot} is missing or empty')
@@ -74,7 +77,7 @@ def problems(tag, platform, installer, records):
 def main():
     tag, platform, installer, changed_file, records = sys.argv[1:]
     changed = Path(changed_file).read_text(encoding='utf-8').splitlines()
-    if changed != ['ALL'] and not any(touched(p, platform) for p in changed):
+    if platform == 'web' and changed != ['ALL'] and not any(touched(p, platform) for p in changed):
         print(f'no front-end change for {platform}, record not required')
         return 0
     found = problems(tag, platform, installer, Path(records))
