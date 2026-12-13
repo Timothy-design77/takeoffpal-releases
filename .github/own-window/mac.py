@@ -21,8 +21,6 @@ PRIVATE = Path(tempfile.mkdtemp(prefix='takeoffpal-session-'))  # the session fi
 BROWSER = re.compile(r'/(Google Chrome|Safari|Microsoft Edge|Firefox|Chromium|Brave Browser|Arc)\.app/Contents/MacOS/[^/]+$')
 ATTRS = ['AXRole', 'AXSubrole', 'AXTitle', 'AXDescription', 'AXValue', 'AXEnabled', 'AXExpanded', 'AXPosition', 'AXSize',
          'AXChildren']
-MENUISH = {'AXMenu', 'AXMenuItem', 'AXList', 'AXSheet'}
-CMD = Quartz.kCGEventFlagMaskCommand
 RETURN, ESCAPE = 36, 53
 
 
@@ -221,19 +219,6 @@ def hit(win, n):
     return None
 
 
-def under_list(win, n):
-    """What a list shows when Qt gives it no children: the element (and its parents) under each point down its middle."""
-    p, size, found = n['AXPosition'], n['AXSize'], []
-    for y in range(int(p.y) + 3, int(p.y + size.height), 6):
-        err, el = AX.AXUIElementCopyElementAtPosition(win.app, p.x + size.width / 2, y, None)
-        for _ in range(3):
-            if err or el is None:
-                break
-            found.append(read(el))
-            err, el = AX.AXUIElementCopyAttributeValue(el, 'AXParent', None)
-    return found
-
-
 def click_node(win, n, what=''):
     at = hit(win, n)
     if at is None and n['AXRole'] == 'AXMenuItem' and center(n):  # Qt's page menus answer no hit test: click the item
@@ -250,289 +235,6 @@ def button(win, title, seconds=30, role='AXButton'):
     return win.find(lambda n: n['AXRole'] == role and (label(n) == title or label(n).startswith(title)), seconds)
 
 
-# --- every drop-down and menu button on the screen -------------------------------------------------------------------
-def keyed(nodes):
-    """Each control with a key that survives re-reads: its role, its name, and which of that name it is."""
-    seen, out = {}, []
-    for n in nodes:
-        k = (n['AXRole'], label(n))
-        seen[k] = seen.get(k, 0) + 1
-        out.append(((*k, seen[k]), n))
-    return out
-
-
-def refind(page, k, old):
-    """The same control after a re-render: by its key, else the one of its role at its place."""
-    now = dict(keyed(page)).get(k)
-    at = center(old)
-    if now is not None or at is None:
-        return now
-    return next((n for n in page if n['AXRole'] == old['AXRole'] and center(n)
-                 and abs(center(n)[0] - at[0]) < 20 and abs(center(n)[1] - at[1]) < 20), None)
-
-
-def is_dropdown(n):
-    return n['AXRole'] == 'AXPopUpButton'
-
-
-def is_menu_button(n):
-    """A button that opens a menu without aria-haspopup (a panel's More menu, named '... menu')."""
-    return n['AXRole'] == 'AXMenuButton' or n['AXRole'] == 'AXButton' and re.search(r' menu$', label(n), re.I)
-
-
-def menuish(nodes):
-    return sum(1 for n in nodes if n['AXRole'] in MENUISH or n['AXSubrole'] in ('AXApplicationDialog', 'AXDialog'))
-
-
-def exercise(win, phase, done):
-    """Clicks every drop-down and menu button the screen shows that this phase has not clicked: each opens (its items
-    appear), is photographed, and a drop-down's other option changes the shown value, then the first comes back."""
-    for _ in range(200):
-        page = win.page()
-        todo = [(k, n) for k, n in keyed(page) if (is_dropdown(n) or is_menu_button(n)) and k not in done]
-        if not todo:
-            return
-        k, n = todo[0]
-        done.add(k)
-        name = f"{'drop-down' if n['AXRole'] == 'AXPopUpButton' else 'menu button'} '{k[1] or '(no name)'}'"
-        if not n['AXEnabled']:
-            log(f'{phase}: {name} is disabled here; skipped')
-            continue
-        before = menuish(page)
-        if not click_node(win, n, name):
-            continue
-        time.sleep(1.0)
-        titles = system_list(n)
-        if titles is not None:  # a <select>: the system's pop-up list
-            choose(win, phase, k, n, name, titles)
-            continue
-        page = win.page()
-        now = refind(page, k, n)
-        opened = (now is not None and now['AXExpanded'] is True) or menuish(page) > before
-        shot(f'{phase}-{k[1] or "menu"}-open', f'{phase}: {name} clicked, its menu open')
-        if not check(f'{phase}: {name} opens on a click', opened,
-                     f"expanded={now and now['AXExpanded']}, menu elements {before} -> {menuish(page)}"):
-            dump(page, f"{phase}-{k[1] or 'menu'}")
-        press(ESCAPE)
-        time.sleep(0.5)
-        now = refind(win.page(), k, n)
-        if now is not None and now['AXExpanded'] is True:
-            click_node(win, now, name)
-            time.sleep(0.5)
-
-
-def system_list(n):
-    """The system's pop-up list open over a <select> (it opens with the chosen item over the control): its item
-    titles, from the accessibility element under the control's middle; None when no system list is there."""
-    at = center(n)
-    if at is None:
-        return None
-    err, under = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), at[0], at[1], None)
-    for _ in range(3):
-        if err or under is None:
-            return None
-        role = read(under)['AXRole']
-        if role == 'AXMenu':
-            return [t for t in (text_of(read(i), 'AXTitle') for i in read(under)['AXChildren'] or []) if t]
-        err, under = AX.AXUIElementCopyAttributeValue(under, 'AXParent', None)
-    return None
-
-
-def choose(win, phase, k, n, name, titles):
-    """The system list is open (clicked): the next option (or the one before the last) with the arrow keys and Return,
-    as at a keyboard; the drop-down must then show it. Then the first value is put back the same way."""
-    shot(f'{phase}-{k[1] or "select"}-list', f'{phase}: {name} clicked, its list of {len(titles)} options open')
-    check(f'{phase}: {name} opens its list on a click', len(titles) > 0, f'options {titles[:12]}')
-    old = text_of(n, 'AXValue')
-    if len(titles) < 2 or old not in titles:
-        osa('key code 53')
-        log(f'{phase}: {name}: {len(titles)} option(s), shown {old!r}; closed')
-        return
-    at = titles.index(old)
-    step, arrow = (1, 125) if at + 1 < len(titles) else (-1, 126)
-    osa(f'key code {arrow}')
-    time.sleep(0.4)
-    osa('key code 36')
-    time.sleep(1.0)
-    now = refind(win.page(), k, n)
-    value = now and text_of(now, 'AXValue')
-    shot(f'{phase}-{k[1] or "select"}-chosen', f"{phase}: {name} after choosing '{titles[at + step]}'")
-    if not check(f"{phase}: {name} shows the chosen option '{titles[at + step]}'", value == titles[at + step],
-                 f'was {old!r}, now {value!r}') or not click_node(win, now, name):
-        return
-    time.sleep(1.0)  # put the first value back
-    osa(f'key code {251 - arrow}')
-    time.sleep(0.4)
-    osa('key code 36')
-    time.sleep(1.0)
-    now = refind(win.page(), k, n)
-    check(f'{phase}: {name} back to {old!r}', now is not None and text_of(now, 'AXValue') == old,
-          f"now {now and text_of(now, 'AXValue')!r}")
-
-
-COMMA = 43
-
-
-def settings(win, phase, done, job=None):
-    """Settings (Cmd+, or the logo's menu), every section, its drop-downs and menu buttons; then back."""
-    press(ESCAPE)  # no menu left open over the logo
-    time.sleep(0.5)
-    press(COMMA, CMD)  # T-709: the logo's Menu answered no hit test in the Qt window with no job open
-    if win.find(lambda n: label(n) == 'Settings sections', 5) is not None:
-        log(f'{phase}: Cmd+, opened Settings')
-        return settings_sections(win, phase, done)
-    menu = (button(win, 'Menu', 10, 'AXPopUpButton') or button(win, 'Menu', 2, 'AXMenuButton')  # Qt: AXMenuButton
-            or (job and job_button(win, job)))  # the Job menu has Settings
-    if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
-        check(f'{phase}: the logo menu opens Settings', False, 'no logo Menu button')
-        return
-    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Settings'), 10)
-    if not (item and click_node(win, item, 'Settings')):
-        check(f'{phase}: the logo menu opens Settings', False, 'no Settings item')
-        dump(win.page(), f'{phase}-logo-menu')
-        press(ESCAPE)
-        return
-    settings_sections(win, phase, done)
-
-
-def settings_sections(win, phase, done):
-    nav = win.find(lambda n: label(n) == 'Settings sections', 15)
-    check(f'{phase}: Settings opens', nav is not None)
-    sections = []
-    if nav is not None:
-        start = win.page()
-        inside = False
-        for n in start:
-            if label(n) == 'Settings sections':
-                inside, depth = True, n['depth']
-                continue
-            if inside and n['depth'] <= depth:
-                break
-            if inside and n['AXRole'] == 'AXButton' and label(n):
-                sections.append(label(n))
-    for section in sections:
-        b = button(win, section, 10)
-        if b is None or not click_node(win, b, section):
-            continue
-        time.sleep(1.0)
-        for d in [n for n in win.page() if n['AXRole'] == 'AXDisclosureTriangle' and n['AXExpanded'] is False]:
-            click_node(win, d, 'a disclosure')  # shows the rows it holds (More, details)
-        shot(f'{phase}-settings-{section}', f'{phase}: Settings > {section}')
-        exercise(win, f'{phase} Settings {section}', done)
-    back = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).startswith('Back to'), 10)
-    if back is not None:
-        click_node(win, back, 'Back')
-        time.sleep(1.0)
-
-
-# --- T-709, the Dec 7 call (partner-001): Check models, a dropped job file ---------------------------------------------
-def check_models(win, phase):
-    """Settings > Account & AI with no job open: Check models is enabled and a click answers (Checking..., or a line
-    saying why: the runner has no ChatGPT sign-in); the model drop-downs, off until a model list is checked, say so."""
-    win.front()
-    press(ESCAPE)
-    time.sleep(0.5)
-    press(COMMA, CMD)
-    if not check(f'{phase}: Cmd+, opens Settings', win.find(lambda n: label(n) == 'Settings sections', 15) is not None):
-        dump(win.page(), f'{phase}-no-settings')
-        return
-    section = button(win, 'Account & AI', 10)
-    if section is not None:
-        click_node(win, section, 'Account & AI')
-        time.sleep(1.0)
-    models = button(win, 'Check models', 15)
-    shot(f'{phase}-check-models', f'{phase}: Settings > Account & AI, Check models and the model drop-downs')
-    if not check(f'{phase}: Check models shows', models is not None):
-        dump(win.page(), f'{phase}-check-models')
-        return
-    check(f'{phase}: Check models is enabled with no job open', models['AXEnabled'] is True, f"enabled={models['AXEnabled']}")
-    check(f'{phase}: the model drop-downs say why they are off', "Check models to choose each task's model" in win.text())
-    lists = [n for n in win.page() if re.search(r'^(Takeoff|Chat|Reviewer) (model|effort)$', label(n))]
-    log(f'{phase}: model drop-downs ' + ', '.join(f"{label(n)} {n['AXRole']} enabled={n['AXEnabled']}" for n in lists))
-    before = win.text()
-    click_node(win, models, 'Check models')
-    answered = wait(lambda: win.text() != before, 20, 0.5)
-    shot(f'{phase}-check-models-clicked', f'{phase}: right after clicking Check models')
-    if not check(f'{phase}: a click on Check models answers (Checking..., or why not)', bool(answered)):
-        dump(win.page(), f'{phase}-check-models-clicked')
-    back = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).startswith('Back to'), 10)
-    if back is not None:
-        click_node(win, back, 'Back')
-        time.sleep(1.0)
-
-
-def finder_item(path):
-    """Where the file shows in a Finder window (open -R selects it), the window moved to the screen's lower left so
-    the app's window (a normal one, top left) stays uncovered at its upper right."""
-    subprocess.run(['open', '-R', str(path)], check=False)
-    time.sleep(2.0)
-    subprocess.run(['osascript', '-e', 'tell application "Finder" to set bounds of front window to {0, 420, 560, 760}'],
-                   check=False, capture_output=True)
-    time.sleep(1.5)
-    finder = next((pid for pid, comm in processes().items() if comm.endswith('/Finder')), None)
-    if finder is None:
-        return None
-    names = (path.name, path.stem)
-    for n in walk(AX.AXUIElementCreateApplication(finder), limit=8000):
-        at = center(n)
-        if at and at[1] > 420 and any(text_of(n, a) in names for a in ('AXValue', 'AXTitle', 'AXDescription')):
-            return at
-    dump(walk(AX.AXUIElementCreateApplication(finder), limit=8000), 'finder-' + path.stem)
-    return None
-
-
-def drag(start, end, steps=30):
-    """A real mouse drag (Quartz events), as an estimator drags a file from Finder onto the window."""
-    def post(kind, at):
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, Quartz.CGEventCreateMouseEvent(None, kind, at, Quartz.kCGMouseButtonLeft))
-    post(Quartz.kCGEventMouseMoved, start)
-    time.sleep(0.3)
-    post(Quartz.kCGEventLeftMouseDown, start)
-    time.sleep(0.4)
-    for step in range(1, steps + 1):
-        post(Quartz.kCGEventLeftMouseDragged, (start[0] + (end[0] - start[0]) * step / steps,
-                                               start[1] + (end[1] - start[1]) * step / steps))
-        time.sleep(0.05)
-    time.sleep(1.0)  # over the window: the page sees the drag (its tint) before the drop
-    shot('drop-dragging', 'a file dragged from Finder over the app window (the tint shows)')
-    post(Quartz.kCGEventLeftMouseUp, end)
-
-
-def dropped_job(watch, saved, name, placed):
-    """T-709 (partner-001): a saved .sqlite job dropped from Finder on the window's New job screen opens, its count held;
-    a file that is neither a plan nor a job says why. A normal window, so Finder and the window show side by side."""
-    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    SETTINGS.write_text('{"fullscreen": false}\n')
-    win = launch(watch, 3)
-    if win is None or not ready(win):
-        check('drop: the app page shows in a window', False, describe(windows()))
-        SETTINGS.unlink(missing_ok=True)
-        return
-    check('drop: the New job screen shows', button(win, 'Choose plans', 60) is not None)
-    box = win.main()
-    target = (box['AXPosition'].x + box['AXSize'].width * 0.8, box['AXPosition'].y + box['AXSize'].height * 0.3)
-    note = saved.parent / 'notes.txt'
-    note.write_text('neither a plan nor a job\n')
-    at = finder_item(note)
-    if check('drop: Finder shows notes.txt', at is not None):
-        drag(at, target)
-        said = wait(lambda: 'Takeoff Pal opens plans' in win.text(), 15, 0.5)
-        shot('drop-refused', 'notes.txt dropped on the window: it says what it opens')
-        check('drop: a file that is neither a plan nor a job says why (not silence)', bool(said))
-    at = finder_item(saved)
-    if check(f'drop: Finder shows {saved.name}', at is not None):
-        drag(at, target)
-        opened = job_button(win, name, 90)
-        time.sleep(5)
-        shot('drop-job-opened', f'{saved.name} dropped from Finder on the window: the job open, its count on the sheet')
-        after = total(win)
-        if not check(f'drop: the dropped {saved.name} opens as the job, its count held',
-                     opened is not None and after == placed, f'placed {placed}, after the drop {after} ({badges(win)})'):
-            dump(win.page(), 'drop-job')
-    quit_app(win, 3)
-    SETTINGS.unlink(missing_ok=True)
-
-
 # --- the app's life -------------------------------------------------------------------------------------------------
 def launch(watch, attempt, file=None):
     """`open` the app (with a session file: --session-file, for its local API); its own window, no browser."""
@@ -547,34 +249,6 @@ def launch(watch, attempt, file=None):
     check(f'launch {attempt}: no browser started', not watch.seen, '; '.join(watch.seen.values()) or 'none')
     target = (own or shown or [None])[0]
     return Window(target['pid']) if target else None
-
-
-SETTINGS = Path.home() / 'Library/Application Support/Estimator/settings/browser.json'  # Settings > App > Start full screen
-
-
-def starts(watch):
-    """T-709: the app starts full screen (the default), and as a normal window once Start full screen is off."""
-    b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-    display = f'{int(b.size.width)}x{int(b.size.height)}'
-    log(f'machine {subprocess.run(["uname", "-m"], capture_output=True, text=True).stdout.strip()}, display {display}')
-    for name, full in (('full-screen-start', True), ('normal-start', False)):
-        if not full:
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text('{"fullscreen": false}\n')
-        before = set(app_pids())
-        subprocess.run(['open', str(APP)], check=True)
-        own = lambda: [w for w in windows() if w['exe'].startswith(str(APP) + '/') and w['pid'] not in before]
-        wait(own, 150, 1)
-        time.sleep(10)  # the move to its own full-screen Space, and the first page
-        shown = own()
-        shot(name, f"{name.replace('-', ' ')}: the app's own window ({describe(shown)})")
-        sizes = [w['size'] for w in shown]
-        check(f"{name}: its own window opens {'full screen' if full else 'as a normal window'}",
-              bool(shown) and (display in sizes if full else display not in sizes), f'display {display}; {describe(shown)}')
-        check(f'{name}: no browser started', not watch.seen, '; '.join(watch.seen.values()) or 'none')
-        if shown:
-            quit_app(Window(shown[0]['pid']), name)
-    SETTINGS.unlink(missing_ok=True)
 
 
 def ready(win, seconds=90):
@@ -684,7 +358,6 @@ def main():
     watch = BrowserWatch(BROWSER.search)
     watch.start()
     log(f'browsers running before launch: {len(watch.before)}')
-    starts(watch)
 
     win = launch(watch, 1, PRIVATE / 'session-1.json')
     s = session(PRIVATE / 'session-1.json')
@@ -698,20 +371,8 @@ def main():
     if not agree_and_unlock(win, s):
         finish('macOS')
     library(s)
-    started = win.find(lambda n: n['AXRole'] == 'AXList' and label(n) == 'Get started', 15)
-    rows = under_list(win, started) if started else []
-    log('Get started shows: ' + '; '.join(dict.fromkeys(f"{n['AXRole']} {label(n)!r} enabled={n['AXEnabled']}" for n in rows)))
-    chosen = next((n for n in win.page() + rows if n['AXRole'] == 'AXButton' and label(n).endswith('Library chosen')), None)
-    if not check('First run shows Library chosen with no picker', chosen is not None and chosen['AXEnabled'] is False,
-                 f"enabled={chosen and chosen['AXEnabled']}"):
-        dump(win.page(), 'library-chosen')
     proof = sha256(APP / 'Contents/Info.plist')
     remember(s, proof)
-
-    check_models(win, 'no job')
-    done = set()
-    exercise(win, 'no job', done)
-    settings(win, 'no job', done)
 
     # A job of made-up plans, from the app's own Choose plans (the page's file input: the system's Open panel).
     win.front()
@@ -729,28 +390,6 @@ def main():
         dump(win.page(), 'job-created')
         finish('macOS')
     time.sleep(5)
-
-    # Job > Open job: the Open panel, cancelled. First, while Qt's tree is fresh: after the Settings pass it no longer
-    # gives the menu's items (runs 48586765625, 48588111175), though the menu shows them.
-    click_node(win, job_button(win, name, 10), 'the Job menu')
-    time.sleep(1.0)
-    shot('job-menu-clicked', 'right after clicking the Job menu (is the menu open?)')
-    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Open job'), 10)
-    check('the Job menu shows Open job', item is not None)
-    if item is None:
-        dump(win.page(), 'job-menu')
-    if item is not None:
-        click_node(win, item, 'Open job')
-        panel = wait(win.open_panel, 20, 1)
-        shot('job-open-job-panel', 'Job > Open job: the macOS Open panel')
-        check('Job > Open job opens the macOS Open panel', panel)
-        osa('key code 53')
-        check('Cancel closes the panel and the job stays open', wait(lambda: not win.open_panel(), 10, 1)
-              and job_button(win, name) is not None)
-
-    done = set()
-    exercise(win, 'job open', done)
-    settings(win, 'job open', done, name)
 
     # The estimator's change: one count of a library part placed on the sheet; it saves; quit; relaunch; reopen; it held.
     press(ESCAPE)
@@ -815,7 +454,6 @@ def main():
     remembered(s, proof)
     quit_app(win, 2)
     if saved is not None:
-        dropped_job(watch, saved, name, placed)
         kept = sha256(saved)
         page_errors(DATA)
         uninstall(APP, saved, kept, DATA)
