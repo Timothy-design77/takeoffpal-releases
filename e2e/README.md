@@ -1,7 +1,6 @@
 # Fresh-install E2E records
 
-Ship publishes an installer whose platform's front end changed since the last Latest release only with a passing
-record here (`.github/check-e2e-record.py` lists which Estimator paths count for which platform). A real person, or a
+Ship requires a passing record for every desktop build, including changes outside the front end. A real person, or a
 screen-work session on a real machine, installs the exact draft installer as a new customer would and records it.
 
 One folder per release tag, one record per platform (`windows`, `macos`, `linux`), screenshots beside it:
@@ -15,6 +14,7 @@ e2e/v5.3.0/macos-download.png ...
 {
   "installer_sha256": "<sha256 of the draft's installer, from its .sha256 file>",
   "fresh_install": true,
+  "upgrade_from": "5.2.0",
   "used_workarounds": false,
   "result": "pass",
   "machine": "<a real machine and a fresh user account, never a CI runner>",
@@ -27,10 +27,37 @@ e2e/v5.3.0/macos-download.png ...
     "sign_in": {"result": "pass", "screenshot": "macos-sign_in.png"},
     "paste_right_click": {"result": "pass", "screenshot": "macos-paste_right_click.png"},
     "plan_upload": {"result": "pass", "screenshot": "macos-plan_upload.png"},
-    "save_reopen": {"result": "pass", "screenshot": "macos-save_reopen.png"}
+    "save_reopen": {"result": "pass", "screenshot": "macos-save_reopen.png"},
+    "chat_start": {"result": "pass", "screenshot": "macos-chat.png"},
+    "retry_start": {"result": "pass", "screenshot": "macos-retry.png"},
+    "copy_paste": {"result": "pass", "screenshot": "macos-copy.png"},
+    "bug_report": {"result": "pass", "screenshot": "macos-bug_report.png", "report_id": "<fresh receipt>"},
+    "single_instance": {"result": "pass", "screenshot": "macos-reopen.png"},
+    "wheel_trackpad": {"result": "pass", "screenshot": "macos-zoom.png"},
+    "upgrade_chat_start": {"result": "pass", "screenshot": "macos-upgrade-chat.png"},
+    "upgrade_retry_start": {"result": "pass", "screenshot": "macos-upgrade-retry.png"},
+    "upgrade_copy_paste": {"result": "pass", "screenshot": "macos-upgrade-copy.png"},
+    "upgrade_bug_report": {"result": "pass", "screenshot": "macos-upgrade-report.png", "report_id": "<upgrade receipt>"},
+    "upgrade_single_instance": {"result": "pass", "screenshot": "macos-upgrade-reopen.png"},
+    "upgrade_wheel_trackpad": {"result": "pass", "screenshot": "macos-upgrade-zoom.png"}
   }
 }
 ```
+
+Use the same installer for both scenarios and a separate screenshot for each step. Accept the terms and usage
+consent. Repeat the following steps after upgrading from the previous version (5.2.0 for 5.2.1), with the
+`upgrade_` prefix and a different receipt.
+
+- `chat_start`: connect a model and start a takeoff from chat.
+- `retry_start`: force a failed start and use **Start takeoff again**.
+- `copy_paste`: copy a chat reply and paste it.
+- `single_instance`: quit, reopen, force-quit and reopen. Check a second launch focuses the only copy.
+- `wheel_trackpad` (Mac only): zoom with the mouse wheel and trackpad. Check panning separately.
+- `bug_report`: submit a test bug offline, reconnect and confirm automatic delivery. Save a
+  screenshot of the receipt and copy its 32 lowercase hexadecimal characters into `report_id`. A local folder name,
+  a queued copy or a status without a receipt does not count.
+
+Keep the original fresh-install steps as well.
 
 - `download`: the exact draft installer (Latest is still the old build), in a browser on the fresh machine, so the
   system treats it as a customer's download (on a Mac, quarantine applies).
