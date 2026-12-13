@@ -24,7 +24,8 @@ FRONTEND = {  # Estimator paths a customer sees on each platform; a trailing / i
     'web': ['site/*.html', 'site/*.css', 'site/site.js', 'site/assets/', 'site/vercel.json', 'site/.vercelignore',
             'site/api/_pages.py', 'site/api/_signup_page.py', 'site/api/register.py', 'site/api/_microcopy.json'],
 }
-STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen', 'bug_report']
+STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
+FLOW = ['chat_start', 'retry_start', 'copy_paste', 'bug_report', 'single_instance']
 WEB_STEPS = ['open_preview', 'sign_up', 'accept_terms', 'download']
 
 
@@ -59,16 +60,34 @@ def problems(tag, platform, installer, records):
         if not isinstance(record.get(field), str) or not record[field].strip():
             out.append(f'{field} is missing')
     steps = record.get('steps') if isinstance(record.get('steps'), dict) else {}
-    for name in WEB_STEPS if platform == 'web' else STEPS:
+    required = WEB_STEPS
+    if platform != 'web':
+        previous = record.get('upgrade_from')
+        if (not isinstance(previous, str) or not re.fullmatch(r'\d+\.\d+\.\d+', previous)
+                or previous == tag.removeprefix('v') or tag == 'v5.2.1' and previous != '5.2.0'):
+            out.append('upgrade_from must name the previous installed version')
+        flow = FLOW + (['wheel_trackpad'] if platform == 'macos' else [])
+        required = STEPS + flow + ['upgrade_' + name for name in flow]
+    receipts = set()
+    screenshots = set()
+    for name in required:
         step = steps.get(name)
         if not isinstance(step, dict):
             out.append(f'step {name} is missing')
             continue
         if step.get('result') != 'pass':
             out.append(f'step {name} result is {step.get("result")!r}, not "pass"')
-        if name == 'bug_report' and not re.fullmatch('[0-9a-f]{32}', str(step.get('report_id', ''))):
-            out.append('step bug_report needs the server report_id shown on this installer')
+        if name in ('bug_report', 'upgrade_bug_report'):
+            receipt = step.get('report_id')
+            if not isinstance(receipt, str) or not re.fullmatch('[0-9a-f]{32}', receipt) or receipt in receipts:
+                out.append(f'step {name} needs its own server report_id shown on this installer')
+            else:
+                receipts.add(receipt)
         shot = record_path.parent / str(step.get('screenshot') or '?')
+        if platform != 'web':
+            if shot.resolve() in screenshots:
+                out.append(f'step {name} reused screenshot {shot}')
+            screenshots.add(shot.resolve())
         if not shot.is_file() or shot.stat().st_size == 0:
             out.append(f'step {name} screenshot {shot} is missing or empty')
     return out
