@@ -1,15 +1,22 @@
 name: Site health
-# Model-free live check of takeoffpal.com every 15 minutes. A failed run emails the repo owner at once (GitHub's
-# failed-workflow notice). It fails when takeoffpal.com/register, takeoffpal.com/download or the beta download page
-# (takeoffpal-beta.vercel.app/download) does not answer 200, when the beta page's three installer links do not
-# resolve, when this repo's download page (GitHub Pages) does not link the three latest installers (so not "Coming
-# soon" or a pinned release), when takeoffpal.com/api/accept does not keep a real acceptance (200), or when
-# takeoffpal.com/api/register?health=1 does not answer {"ok":true} (RESEND_API_KEY unset, or a build without sign-up notices). That acceptance is marked as this
-# check: page /health-check, host github-actions-health-check. This repo is public, so the runs cost nothing.
+# Model-free live check of takeoffpal.com every 15 minutes (GitHub runs it far less often, hours apart), and after each
+# Ship run and each deploy of this repo's download page (GitHub Pages). A failed run emails the repo owner at once
+# (GitHub's failed-workflow notice). It fails when takeoffpal.com/register, takeoffpal.com/download, the beta download
+# page (takeoffpal-beta.vercel.app/download) or this repo's download page does not answer 200, when any of those three
+# download pages does not link each platform's latest installer by name (EXPECTED; so not "Coming soon", a pinned
+# release or a missing platform), when a linked installer does not resolve, when takeoffpal.com/api/accept does not
+# keep a real acceptance (200), or when takeoffpal.com/api/register?health=1 does not answer JSON with "ok" true
+# (RESEND_API_KEY unset, or a build without sign-up notices). That acceptance is marked as this check: page
+# /health-check, host github-actions-health-check. This repo is public, so the runs cost nothing.
+# .github/tests/test_site_health.py runs this check against stubbed pages.
 on:
   schedule:
     - cron: '*/15 * * * *'  # every 15 minutes (UTC)
   workflow_dispatch:
+  workflow_run:  # a Ship run just changed (or tried to change) the Latest every download link points at
+    workflows: [Ship]
+    types: [completed]
+  page_build:  # this repo's download page just deployed
 
 permissions: {}
 
@@ -29,6 +36,12 @@ jobs:
 
           SITE, BETA = 'https://takeoffpal.com', 'https://takeoffpal-beta.vercel.app/download'
           PAGES = 'https://timothy-design77.github.io/takeoffpal-releases/'
+          LATEST = 'https://github.com/Timothy-design77/takeoffpal-releases/releases/latest/download/'
+          WINDOWS, MAC = 'TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg'
+          EXPECTED = {  # each download page: the link attribute its buttons use, and each platform's installer
+              SITE + '/download': ('href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'}),
+              BETA: ('data-href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.AppImage'}),  # gated until accepted
+              PAGES: ('href', {WINDOWS, MAC, 'TakeoffPal-Linux-x86_64.tar.gz'})}
 
           def ask(url, body=None, method=None):
               """(status, text) of one request, retried twice on a network error or a 5xx."""
@@ -50,25 +63,31 @@ jobs:
 
           failed = []
           pages = {}
-          for url in (SITE + '/register', SITE + '/download', BETA, PAGES):
+          for url in (SITE + '/register', *EXPECTED):
               status, pages[url] = ask(url)
               print(f'{url}: {status}')
               if status != 200:
                   failed.append(f'{url} answered {status}')
-          for page in (BETA, PAGES):  # three latest installer links each ("Coming soon" or a pinned tag leaves fewer)
-              links = set(re.findall(
-                  r'https://github\.com/Timothy-design77/takeoffpal-releases/releases/latest/download/[\w.-]+', pages[page]))
-              for link in sorted(links):
-                  status, _ = ask(link, method='HEAD')
-                  print(f'{link.rsplit("/", 1)[1]}: {status}')
-                  if status != 200:
-                      failed.append(f'{link} answered {status}')
-              if len(links) != 3:
-                  failed.append(f'{page} lists {len(links)} installer links, not 3')
+          linked = set()
+          for page, (attribute, names) in EXPECTED.items():  # each platform's installer by name, from the latest release
+              live = re.sub(r'<!--.*?-->', '', pages[page], flags=re.S)  # a commented-out link is no link
+              found = set(re.findall(rf'''(?<![\w-]){attribute}=["']{re.escape(LATEST)}([^"']+)["']''', live))
+              linked |= found
+              if names - found:
+                  failed.append(f'{page} does not link {sorted(names - found)}')
+          for name in sorted(linked):  # every linked installer once (a missing expected one already failed)
+              status, _ = ask(LATEST + name, method='HEAD')
+              print(f'{name}: {status}')
+              if status != 200:
+                  failed.append(f'{LATEST}{name} answered {status}')
           status, text = ask(SITE + '/api/register?health=1')
           print(f'/api/register?health=1: {status}')
-          if status != 200 or text != '{"ok":true}':  # a page instead of this answer is a build without the notices
-              failed.append(f'/api/register?health=1 answered {status} {text[:40]!r}, not {{"ok":true}}: no sign-up mail key or an older build')
+          try:  # a page instead of this answer is a build without the notices
+              answer = json.loads(text)
+          except ValueError:
+              answer = None
+          if status != 200 or not isinstance(answer, dict) or answer.get('ok') is not True:
+              failed.append(f'/api/register?health=1 answered {status} {text[:40]!r}, not "ok" true: no sign-up mail key or an older build')
           found = re.search(r'data-accept="trial" data-versions="([^"]+)"', pages[BETA])
           if not found:
               failed.append(f'{BETA} has no acceptance box')

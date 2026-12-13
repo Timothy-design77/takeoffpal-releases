@@ -39,6 +39,8 @@ jobs:
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
       - name: Ship's E2E record step
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
+      - name: Site health check
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_site_health.py
       - name: Workflow lint
         if: runner.os == 'Linux'
         run: |
