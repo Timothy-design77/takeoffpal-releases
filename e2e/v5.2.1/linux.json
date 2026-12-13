@@ -1,0 +1,72 @@
+{
+  "installer_sha256": "5713b76101af773c305214ac975551778f8f679ddb5d6becc0b9fd98ed969a5c",
+  "source_commit": "ce7b9161c238e95f96c894d6b09cc842724d2ad2",
+  "fresh_install": true,
+  "used_workarounds": false,
+  "result": "pass",
+  "machine": "MSI Raider (Omarchy Linux), fresh local user",
+  "tester": "Codex computer-use session (Astra 6.3) for Tim Dunkin",
+  "date": "2026-12-13",
+  "steps": {
+    "download": {
+      "result": "pass",
+      "screenshot": "linux-download.png",
+      "note": "Chrome followed a temporary GitHub draft asset link opened from a local HTML file. The 446,601,720-byte AppImage in Downloads matched the draft SHA-256."
+    },
+    "install": {
+      "result": "pass",
+      "screenshot": "linux-install.png",
+      "note": "Allowed execution by the owner in File Properties, double-clicked in Downloads and chose Execute."
+    },
+    "open": {
+      "result": "pass",
+      "screenshot": "linux-open.png",
+      "note": "Accepted the first-run terms and usage reporting."
+    },
+    "sign_in": {
+      "result": "pass",
+      "screenshot": "linux-sign_in.png",
+      "note": "Unlocked with the test license. Electrical, Plumbing and HVAC appeared in New job. Selected Electrical."
+    },
+    "picker": {
+      "result": "pass",
+      "screenshot": "linux-picker.png",
+      "note": "Chose the four-sheet NPS sample in Documents/NPS through the file picker."
+    },
+    "plan_upload": {
+      "result": "pass",
+      "screenshot": "linux-plan_upload.png",
+      "note": "All four pages loaded. The app was started from Downloads."
+    },
+    "electrical": {
+      "result": "pass",
+      "screenshot": "linux-electrical.png",
+      "note": "Placed a 1-gang duplex receptacle plate on sheet E4 and copied it."
+    },
+    "paste-menu": {
+      "result": "pass",
+      "screenshot": "linux-paste-menu.png",
+      "note": "Right-clicked another spot on E4 and chose Paste 1 here."
+    },
+    "paste_right_click": {
+      "result": "pass",
+      "screenshot": "linux-paste_right_click.png",
+      "note": "Two plates on E4 after paste. The details panel shows 2 of 2."
+    },
+    "save": {
+      "result": "pass",
+      "screenshot": "linux-save.png",
+      "note": "Named the job NPS-Linux-521 and clicked Save. Closed the app with the desktop close shortcut. Verified process exit."
+    },
+    "recent": {
+      "result": "pass",
+      "screenshot": "linux-recent.png",
+      "note": "Relaunched the AppImage from Downloads and chose NPS-Linux-521 in Recent."
+    },
+    "save_reopen": {
+      "result": "pass",
+      "screenshot": "linux-save_reopen.png",
+      "note": "The reopened job retained both marks and the $12.30 total."
+    }
+  }
+}
