@@ -1,72 +1,82 @@
 {
-  "installer_sha256": "5713b76101af773c305214ac975551778f8f679ddb5d6becc0b9fd98ed969a5c",
-  "source_commit": "ce7b9161c238e95f96c894d6b09cc842724d2ad2",
+  "installer_sha256": "eb76d7f71b40c84f681196b112d2ae7f6011adf79f19588b9cfc199728bf02bf",
+  "source_commit": "650389be291b2e615385ec7661bbf7b783e72413",
   "fresh_install": true,
   "used_workarounds": false,
   "result": "pass",
-  "machine": "MSI Raider (Omarchy Linux), fresh local user",
-  "tester": "Codex computer-use session (Astra 6.3) for Tim Dunkin",
+  "machine": "MSI Raider (Omarchy Linux), fresh local user tp523",
+  "tester": "Codex screen-work session for Tim Dunkin",
   "date": "2026-12-13",
   "steps": {
     "download": {
       "result": "pass",
       "screenshot": "linux-download.png",
-      "note": "Chrome followed a temporary GitHub draft asset link opened from a local HTML file. The 446,601,720-byte AppImage in Downloads matched the draft SHA-256. The release gate read version 5.2.1 and the source commit above from build-manifest.json inside that AppImage."
+      "note": "Chrome opened the temporary GitHub asset link from a local Download.html page. Draft 479032251, asset 875393766. The completed 446,605,816-byte AppImage matched both the draft checksum and the gated build byte for byte."
+    },
+    "properties": {
+      "result": "pass",
+      "screenshot": "linux-properties.png",
+      "note": "File Properties showed the AppImage in /home/tp523/Downloads."
     },
     "install": {
       "result": "pass",
       "screenshot": "linux-install.png",
-      "note": "Allowed execution by the owner in File Properties, double-clicked in Downloads and chose Execute. The beta customer guide at https://takeoffpal-beta.vercel.app/download instructs Linux users to make the AppImage executable and run it. This test covers the draft AppImage directly."
+      "note": "In File Properties I allowed execution for the owner, then double-clicked the AppImage and chose Execute as described by the Linux guide at https://takeoffpal-beta.vercel.app/download."
     },
     "open": {
       "result": "pass",
       "screenshot": "linux-open.png",
-      "note": "Accepted the first-run terms and usage reporting."
+      "note": "I checked the agreement and clicked Agree and start, including the required usage reporting."
+    },
+    "license": {
+      "result": "pass",
+      "screenshot": "linux-license.png",
+      "note": "The first launch prompted for a license. I entered the test license only in the masked field and clicked Unlock."
     },
     "sign_in": {
       "result": "pass",
       "screenshot": "linux-sign_in.png",
-      "note": "Unlocked with the test license. Electrical, Plumbing and HVAC appeared in New job. Selected Electrical."
+      "note": "New job opened with diagnostics on. The trade picker showed Electrical, Plumbing and HVAC. I selected Electrical."
     },
     "picker": {
       "result": "pass",
       "screenshot": "linux-picker.png",
-      "note": "Chose the four-sheet NPS sample in Documents/NPS through the file picker."
+      "note": "The native picker opened in Downloads. I selected the four-sheet NPS PDF from Documents/NPS."
     },
     "plan_upload": {
       "result": "pass",
       "screenshot": "linux-plan_upload.png",
-      "note": "All four pages loaded. The app was started from Downloads."
+      "note": "All four sheets loaded. E1 appeared on the canvas."
     },
     "electrical": {
       "result": "pass",
       "screenshot": "linux-electrical.png",
-      "note": "Placed a 1-gang duplex receptacle plate on sheet E4 and copied it."
+      "note": "I placed one white 1-gang duplex receptacle plate on the E4 power plan and copied the mark. The total was $6.15."
     },
     "paste-menu": {
       "result": "pass",
       "screenshot": "linux-paste-menu.png",
-      "note": "Right-clicked another spot on E4 and chose Paste 1 here."
+      "note": "I right-clicked another position on E4 and chose Paste 1 here."
     },
     "paste_right_click": {
       "result": "pass",
       "screenshot": "linux-paste_right_click.png",
-      "note": "Two plates on E4 after paste. The details panel shows 2 of 2."
+      "note": "Details showed 2 of 2 plates and a $12.30 total."
     },
     "save": {
       "result": "pass",
       "screenshot": "linux-save.png",
-      "note": "Named the job NPS-Linux-521 and clicked Save. Closed the app with the desktop close shortcut. Verified process exit."
+      "note": "I renamed the job NPS-Linux-523, clicked Save and chose Quit. I verified the app process exited."
     },
     "recent": {
       "result": "pass",
       "screenshot": "linux-recent.png",
-      "note": "Relaunched the AppImage from Downloads and chose NPS-Linux-521 in Recent."
+      "note": "I double-clicked the downloaded AppImage again, chose Execute and opened NPS-Linux-523 from Recent."
     },
     "save_reopen": {
       "result": "pass",
       "screenshot": "linux-save_reopen.png",
-      "note": "The reopened job retained both marks and the $12.30 total."
+      "note": "Both E4 marks and the $12.30 total persisted after relaunch."
     }
   }
 }
