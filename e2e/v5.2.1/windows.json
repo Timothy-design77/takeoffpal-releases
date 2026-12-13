@@ -1,0 +1,58 @@
+{
+  "installer_sha256": "72e77fdf01f129bafdb4d445d1780707318ea94c716fa064f445a6de0307f3b7",
+  "source_commit": "ce7b9161c238e95f96c894d6b09cc842724d2ad2",
+  "fresh_install": true,
+  "used_workarounds": false,
+  "result": "fail",
+  "machine": "Windows 11 evaluation VM (QEMU/KVM) on the MSI Raider, fresh user",
+  "tester": "Codex computer-use session (Astra 6.3) for Tim Dunkin",
+  "date": "2026-12-13",
+  "date_note": "Central time. The VM clock displayed late December 12, two hours behind the host.",
+  "steps": {
+    "download": {
+      "result": "pass",
+      "screenshot": "windows-download.png",
+      "note": "Edge followed a temporary GitHub draft asset link on the sample disc. Chose Keep and confirmed Keep anyway for the uncommon download."
+    },
+    "properties": {
+      "result": "pass",
+      "screenshot": "windows-properties.png",
+      "note": "Explorer showed 264,900,020 bytes and the internet download mark. The independent copy from the same draft asset matched its SHA-256 and embedded commit."
+    },
+    "install": {
+      "result": "pass",
+      "screenshot": "windows-installed.png",
+      "note": "Opened Setup from Downloads and left Open Takeoff Pal selected on Finish."
+    },
+    "open": {
+      "result": "pass",
+      "screenshot": "windows-open.png",
+      "note": "Accepted the terms and required usage reporting in the first-run window."
+    },
+    "sign_in": {
+      "result": "fail",
+      "screenshot": "windows-sign_in.png",
+      "note": "Entered the test license in the app. Unlock reported that the server could not be reached. Retrying Unlock and then exiting the app and reopening it from the desktop left the same error. The app log recorded three offline checks. This screenshot shows the lock screen after reopening."
+    },
+    "trades": {
+      "result": "not_run",
+      "blocked_by": "sign_in"
+    },
+    "paste_right_click": {
+      "result": "not_run",
+      "blocked_by": "sign_in"
+    },
+    "plan_upload": {
+      "result": "not_run",
+      "blocked_by": "sign_in"
+    },
+    "electrical": {
+      "result": "not_run",
+      "blocked_by": "sign_in"
+    },
+    "save_reopen": {
+      "result": "not_run",
+      "blocked_by": "sign_in"
+    }
+  }
+}
