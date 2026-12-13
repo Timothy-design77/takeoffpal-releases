@@ -10,6 +10,7 @@ app inside it, be stapled, and be notarized for both. With REAL_DMG set (macOS),
 """
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -89,6 +90,10 @@ class ShipMacGate(unittest.TestCase):
         print(f'  {label}: exit {result.returncode}', flush=True)
         self.assertEqual(result.returncode == 0, expected == 0, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_voice_typing_audio_input(self):
+        entitlements = plistlib.loads((REPO / '.github/macos-entitlements.plist').read_bytes())
+        self.assertIs(entitlements.get('com.apple.security.device.audio-input'), True)
 
     def test_unsigned(self):
         out = self.gate('optional, unsigned (an auto build with no Apple secrets): allowed', 0)
