@@ -21,7 +21,9 @@ REPO = Path(__file__).resolve().parents[2]
 SHIP = yaml.safe_load((REPO / '.github/workflows/ship.yml').read_text())
 STEP_NAME = 'Fresh-install E2E record - a front-end change needs a real person\'s passing record for this platform'
 BODY = next(s for s in SHIP['jobs']['check']['steps'] if s.get('name') == STEP_NAME)['run']
-STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen', 'bug_report']
+STEPS = ['download', 'install', 'open', 'sign_in', 'paste_right_click', 'plan_upload', 'save_reopen']
+FLOW = ['chat_start', 'retry_start', 'copy_paste', 'bug_report', 'single_instance', 'wheel_trackpad']
+STEPS += FLOW + ['upgrade_' + step for step in FLOW]
 
 
 class E2ERecord(unittest.TestCase):
@@ -67,7 +69,8 @@ class E2ERecord(unittest.TestCase):
             (folder / f'macos-{name}.png').write_bytes(b'png')
             steps[name] = {'result': 'pass', 'screenshot': f'macos-{name}.png'}
         steps['bug_report']['report_id'] = 'ab' * 16
-        record = {'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(), 'fresh_install': True,
+        steps['upgrade_bug_report']['report_id'] = 'cd' * 16
+        record = {'upgrade_from': '5.2.0', 'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(), 'fresh_install': True,
                   'used_workarounds': False, 'result': 'pass', 'machine': 'MacBook Air M2, new user "fresh"',
                   'tester': 'Codex screen work', 'date': '2026-12-11', 'steps': steps}
         record.update(override)
@@ -135,6 +138,22 @@ class E2ERecord(unittest.TestCase):
         self.record()
         (folder / 'macos-bug_report.png').unlink()
         self.assertIn('bug_report screenshot', self.ship('missing receipt screenshot', 1, new))
+
+    def test_both_scenarios_need_independent_proof(self):
+        new = self.change('frontend/src/App.tsx')
+        folder = self.record()
+        steps = json.loads((folder / 'macos.json').read_text())['steps']
+        for missing in ('chat_start', 'upgrade_retry_start', 'upgrade_wheel_trackpad', 'upgrade_bug_report'):
+            self.record(steps={k: v for k, v in steps.items() if k != missing})
+            self.assertIn(missing, self.ship('missing ' + missing, 1, new))
+        self.record(upgrade_from='')
+        self.assertIn('upgrade_from', self.ship('no previous version', 1, new))
+        steps['upgrade_bug_report']['report_id'] = steps['bug_report']['report_id']
+        self.record(steps=steps)
+        self.assertIn('report_id', self.ship('reused receipt', 1, new))
+        steps['upgrade_copy_paste']['screenshot'] = steps['copy_paste']['screenshot']
+        self.record(steps=steps)
+        self.assertIn('reused screenshot', self.ship('reused proof', 1, new))
 
     def test_complete_record_passes(self):
         self.record()
