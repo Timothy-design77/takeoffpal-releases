@@ -66,7 +66,7 @@ jobs:
           set -eu
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:TakeoffPal/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
           cd "$RUNNER_TEMP/estimator"
           commit="$(git rev-parse --verify --quiet "${TAG#build-}^{commit}")" || { echo "::error::Estimator has no single commit ${TAG#build-}"; exit 1; }
