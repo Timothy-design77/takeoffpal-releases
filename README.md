@@ -1,7 +1,7 @@
 # TakeoffPal for Windows: tester guide
 
 ## Install
-1. Download TakeoffPal: https://timothy-design77.github.io/takeoffpal-releases/
+1. Download TakeoffPal: https://takeoffpal.github.io/takeoffpal-releases/
    If your browser says the file isn't commonly downloaded, choose **Keep**.
 2. Open the file. Windows may say "Windows protected your PC", because TakeoffPal isn't signed yet. Click
    **More info**, then **Run anyway**.

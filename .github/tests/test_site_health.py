@@ -15,7 +15,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 BODY = yaml.safe_load((REPO / '.github/workflows/site-health.yml').read_text())['jobs']['health']['steps'][0]['run']
-LATEST = 'https://github.com/Timothy-design77/takeoffpal-releases/releases/latest/download/'
+LATEST = 'https://github.com/TakeoffPal/takeoffpal-releases/releases/latest/download/'
 LINUX_TGZ, APPIMAGE = 'TakeoffPal-Linux-x86_64.tar.gz', 'TakeoffPal-Linux-x86_64.AppImage'
 
 
@@ -38,7 +38,7 @@ def site(register='{"ok":true}', site_download=None, beta=None, pages=None, miss
         'https://takeoffpal.com/download': site_download if site_download is not None else page(*full, LINUX_TGZ),
         'https://takeoffpal-beta.vercel.app/download': (beta if beta is not None else beta_page(*full, APPIMAGE))
         + '<div data-accept="trial" data-versions="{&quot;terms&quot;:&quot;1&quot;}"></div>',
-        'https://timothy-design77.github.io/takeoffpal-releases/': pages if pages is not None else page(*full, LINUX_TGZ),
+        'https://takeoffpal.github.io/takeoffpal-releases/': pages if pages is not None else page(*full, LINUX_TGZ),
         'https://takeoffpal.com/api/register?health=1': register,
         'https://takeoffpal.com/api/accept': '{"ok":true}',
     }
