@@ -54,3 +54,4 @@ real browser on that preview, are:
 - `sign_up`: the real sign-up form shows "Thanks, we got your registration" (lead-only sign-up, Tim Dec 12 2026 10:23 PM CT; no key email).
 - `accept_terms`: the terms as a customer accepts them.
 - `download`: a Download button on /download starts the download (not tied to sign-up).
+- Test sign-ups must not become real leads: use only a reserved test address listed in the site's `INTERNAL_EMAILS` (left out of counts and the call queue), and after the run delete that person on `/leads` with "Delete their details" and say so in the record's `note`. Never sign up with a personal or customer address (T-900 left a real-looking lead, Dec 13 2026).
