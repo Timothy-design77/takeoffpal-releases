@@ -33,10 +33,11 @@ concurrency: ship  # never while Ship checks or publishes a draft
 env:
   TAG: ${{ inputs.tag }}
   SETUP_SHA256: ${{ inputs.setup_sha256 }}
-  # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) that this file was reviewed with. It compiles in
-  # the step holding the eSigner secrets, so only this reviewed script may run there: a change in Estimator needs a
-  # reviewed change of this pin. Its includes come from the pinned NSIS zip.
-  ESTIMATOR_NSI_SHA256: 391a2bef52c6166140c83b8eee5c11bd6a8db1edc1931480dd2fdab0b1b75375
+  # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) reviewed on combo/v5.2.0
+  # (diff from 391a2bef: T-827 removed obsolete catalog findstr lines, T-709 added pinned WinVer.nsh
+  # Win10 1809+ check, T-694 added runtime SID-scoped single-instance mutex; zero new !system commands).
+  # It compiles in the step holding eSigner secrets, so a change in Estimator needs a reviewed pin update.
+  ESTIMATOR_NSI_SHA256: 0c9a22ea0b4c3e11ca181a88c6cd158c14735f06e8684ce98ae516e91aee068e
 
 jobs:
   source:

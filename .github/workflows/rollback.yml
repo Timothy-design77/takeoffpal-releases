@@ -1,8 +1,8 @@
 name: Rollback
-# Fast rollback of public Latest to an already-published, immutable vX.Y.Z release (< 30 seconds).
+# Fast rollback of public Latest to an already-published, immutable vX.Y.Z release.
 # Moves GitHub's Latest badge back to a verified prior release without modifying immutable assets or tags.
-# Immediately switches new downloads (/releases/latest/download/...) AND halts any remaining staged
-# auto-update cohort (since releases/latest/download/latest.json now serves the prior release's lower sequence).
+# Verifies the restored Latest tag, redirect target version, and SHA-256 digests of every served installer
+# (plus latest.json / latest.json.sig when present on target_tag).
 on:
   workflow_dispatch:
     inputs:
@@ -25,8 +25,8 @@ env:
 jobs:
   rollback:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: ship  # same approval boundary as Ship
+    timeout-minutes: 15
+    environment: ship  # same approval boundary as Ship (requires Tim)
     permissions:
       contents: write
     env:
@@ -40,35 +40,93 @@ jobs:
           [ -n "$(printf '%s' "$REASON" | tr -d '[:space:]')" ] || { echo "::error::reason must not be blank"; exit 1; }
           current_latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
           [ "$current_latest" != "$TARGET_TAG" ] || { echo "::error::$TARGET_TAG is already Latest"; exit 1; }
-          meta="$(gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"
+          meta="$(gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets)"
+          mkdir -p "$RUNNER_TEMP/rollback"
+          printf '%s\n' "$meta" > "$RUNNER_TEMP/rollback/target-meta.json"
           is_draft="$(printf '%s' "$meta" | jq -r '.isDraft')"
           is_pre="$(printf '%s' "$meta" | jq -r '.isPrerelease')"
           [ "$is_draft" = false ] && [ "$is_pre" = false ] || { echo "::error::$TARGET_TAG must be a published production release (draft=$is_draft prerelease=$is_pre)"; exit 1; }
           assets="$(printf '%s' "$meta" | jq -r '[.assets[].name] | sort | join(" ")')"
-          required="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
-          for name in $required; do
+          required=(
+            TakeoffPal-Linux-x86_64.AppImage
+            TakeoffPal-Linux-x86_64.AppImage.sha256
+            TakeoffPal-Linux-x86_64.tar.gz
+            TakeoffPal-Mac-arm64.dmg
+            TakeoffPal-Mac-arm64.dmg.sha256
+            TakeoffPal-Setup.exe
+            TakeoffPal-Setup.exe.sha256
+          )
+          for name in "${required[@]}"; do
             printf ' %s ' "$assets" | grep -Fq " $name " || { echo "::error::$TARGET_TAG is missing required asset $name"; exit 1; }
           done
+          gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" \
+            -p TakeoffPal-Setup.exe.sha256 \
+            -p TakeoffPal-Mac-arm64.dmg.sha256 \
+            -p TakeoffPal-Linux-x86_64.AppImage.sha256 \
+            -D "$RUNNER_TEMP/rollback/sidecars"
           echo "previous_latest=$current_latest" >> "$GITHUB_OUTPUT"
 
-      - name: Switch Latest to target_tag and verify live download redirects
+      - name: Switch Latest to target_tag and verify restored version, redirects, and digests
         env:
           PREVIOUS_LATEST: ${{ steps.verify.outputs.previous_latest }}
         run: |
           set -euo pipefail
           gh release edit "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --latest
-          now_latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-          [ "$now_latest" = "$TARGET_TAG" ] || { echo "::error::Latest is $now_latest, expected $TARGET_TAG"; exit 1; }
-          for asset in TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.tar.gz; do
+          now_meta="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease)"
+          now_latest="$(printf '%s' "$now_meta" | jq -r '.tagName')"
+          now_draft="$(printf '%s' "$now_meta" | jq -r '.isDraft')"
+          now_pre="$(printf '%s' "$now_meta" | jq -r '.isPrerelease')"
+          [ "$now_latest" = "$TARGET_TAG" ] && [ "$now_draft" = false ] && [ "$now_pre" = false ] || {
+            echo "::error::Restored Latest mismatch (tag=$now_latest draft=$now_draft prerelease=$now_pre, expected $TARGET_TAG)"; exit 1
+          }
+
+          mkdir -p "$RUNNER_TEMP/rollback/restored"
+          to_check=(TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.tar.gz)
+          if jq -e '.assets[] | select(.name == "latest.json")' "$RUNNER_TEMP/rollback/target-meta.json" >/dev/null; then
+            to_check+=(latest.json latest.json.sig)
+          fi
+
+          for asset in "${to_check[@]}"; do
             url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$asset"
-            code="$(curl -fsSIL -o /dev/null -w '%{http_code}' "$url")"
+            location="$(curl -sSI "$url" | awk 'BEGIN{IGNORECASE=1} /^location:/ {sub(/\r$/, "", $2); print $2; exit}')"
+            expected_path="/$GITHUB_REPOSITORY/releases/download/$TARGET_TAG/$asset"
+            if [[ "$location" != *"$expected_path" ]]; then
+              echo "::error::$url redirected to '$location', expected suffix '$expected_path'"; exit 1
+            fi
+            code="$(curl -fsSL -w '%{http_code}' -o "$RUNNER_TEMP/rollback/restored/$asset" "$url")"
             [ "$code" = 200 ] || { echo "::error::$url answered HTTP $code"; exit 1; }
           done
+
+          python3 -I - "$RUNNER_TEMP/rollback/target-meta.json" "$RUNNER_TEMP/rollback/sidecars" "$RUNNER_TEMP/rollback/restored" "${to_check[@]}" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          meta = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          sidecars, restored = Path(sys.argv[2]), Path(sys.argv[3])
+          names = sys.argv[4:]
+          digests = {a['name']: (a.get('digest') or '').lower() for a in meta.get('assets', [])}
+          rows = []
+          for name in names:
+              got = hashlib.sha256((restored / name).read_bytes()).hexdigest()
+              api_digest = digests.get(name, '')
+              assert api_digest == f'sha256:{got}', f'Restored {name} SHA-256 {got} != release metadata {api_digest!r}'
+              sidecar = sidecars / f'{name}.sha256'
+              if sidecar.is_file():
+                  want = sidecar.read_text(encoding='utf-8').split()[0].lower()
+                  assert got == want, f'Restored {name} SHA-256 {got} != {sidecar.name} {want}'
+              rows.append(f'| `{name}` | `{got}` |')
+          (restored / 'verified-table.md').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+          EOF
+
           {
             echo "## Rollback complete: Latest restored to \`$TARGET_TAG\`"
             echo ""
             echo "- **Rolled back from:** \`${PREVIOUS_LATEST:-unknown}\`"
-            echo "- **Restored Latest:** \`$TARGET_TAG\`"
+            echo "- **Restored Latest:** \`$TARGET_TAG\` (verified published production release)"
             echo "- **Reason:** $REASON"
-            echo "- **Effect:** New downloads immediately serve \`$TARGET_TAG\`; remaining staged auto-update cohorts stop automatically."
+            echo ""
+            echo "### Verified restored downloads (\`/releases/latest/download/...\`) and SHA-256 digests"
+            echo ""
+            echo "| File | Verified SHA-256 |"
+            echo "|---|---|"
+            cat "$RUNNER_TEMP/rollback/restored/verified-table.md"
           } >> "$GITHUB_STEP_SUMMARY"

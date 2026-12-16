@@ -61,13 +61,13 @@ def launch(app, watch, number, *args):
     child = subprocess.Popen(argv, stdout=open(PRIVATE / f'app-output-{number}.txt', 'w'), stderr=subprocess.STDOUT,
                              env={**os.environ, 'APPIMAGE_EXTRACT_AND_RUN': '1'})
     own = wait(own_windows, 180, 1)
-    s = session(file) if file else None
-    time.sleep(2 if file else 5)  # the page draws (session launches already waited for startup ready)
+    time.sleep(15)  # the page draws
     log(f'launch {number}: windows {windows()}')
     shot(f'launch-{number}', f'launch {number}: the screen (X display)')
     check(f"launch {number}: its own window, owned by the app's process (the AppImage's Python)", own,
           '; '.join(f"'{w['name']}' pid {w['pid']} {w['exe']} {w['geometry']}" for w in own or windows()) or 'none')
     check(f'launch {number}: no browser started', not watch.seen, '; '.join(watch.seen.values()) or 'none')
+    s = session(file) if file else None
     if file and not check(f"launch {number}: the app's local session is ready", s is not None):
         stop(child, number)
         finish('Linux')
@@ -140,13 +140,17 @@ def main():
     check('the app is still running', child.poll() is None, f'exit {child.poll()}')
     stop(child, 1)
 
-    child, own, s = launch(app, watch, 2)  # first run: Beta Agreement, gate, key, library, save a job
+    child, own, s = launch(app, watch, 2)  # the Beta Agreement, the gate, the key
     consent_first(s)
     api(s, '/api/v1/consent', {'choice': 'accepted', 'shown_text_sha256': '0' * 64})
     locked_before_key(s)
     shot('gate-before-key', 'agreed, no key yet: the license key screen in the window')
     gate = api(s, '/api/v1/license', {'key': KEY})[1] or {}
     check('The key opens TakeoffPal', gate.get('allowed') is True, f"allowed {gate.get('allowed')}, {gate.get('reason')}")
+    close(s, child, 2)
+
+    child, own, s = launch(app, watch, 3)  # unlocked: the library, a job from a plan, saved
+    unlocked(s, 'The saved key opens TakeoffPal at the next launch')
     library(s)
     proof = sha256(image)
     remember(s, proof)
@@ -154,19 +158,19 @@ def main():
     check('Create and save a job from a plan', bool(job) and Path(job).exists() and len(documents) == 1,
           f'{job}; {len(documents)} plan(s); generation {generation}')
     readers(s)
+    page_started(3, previous_starts=0, minimum=1)
     starts_before_relaunch = session_starts()
-    close(s, child, 2)
+    close(s, child, 3)
     if not (job and Path(job).exists()):
         finish('Linux')
 
-    child, own, s = launch(app, watch, 3, '--project', str(job))  # relaunch: saved key and saved job reopen
-    unlocked(s, 'The saved key opens TakeoffPal at the next launch')
+    child, own, s = launch(app, watch, 4, '--project', str(job))  # the saved job reopens
     after = job_state(s)
     check('Saved job and plan reopen after process restart', after == before, f'saved {before}, reopened {after}')
     remembered(s, proof)
-    page_started(3, previous_starts=starts_before_relaunch, minimum=2)
+    page_started(4, previous_starts=starts_before_relaunch, minimum=2)
     shot('reopened', 'the saved job reopened in the window, its plan drawn')
-    close(s, child, 3)
+    close(s, child, 4)
 
     page_errors(DATA)
     uninstall(app, job, sha256(job), DATA)

@@ -1,34 +1,154 @@
 name: Ship
 # The only way a build becomes public Latest.
-# Airgap:
-# - `check` runs in `environment: build` (read-only Estimator clone only; zero publish or signing keys). It verifies
-#   every installer with ship/release_gate.py, signatures, hosted preflight, and independent installed-build E2E
-#   proof (.github/check-e2e-record.py) tied to the exact installer SHA-256 and Estimator commit.
-# - `publish` runs in `environment: ship` (required reviewer: Tim; sole holder of RELEASES_DEPLOY_KEY). It re-checks
-#   every draft file against check's verified SHA-256s (and optionally against a human-tested pre-release), validates
-#   latest.json (including any staged rollout schedule), pushes the immutable vX.Y.Z tag, and publishes Latest.
+# Airgap and approval order:
+# 1. `stage` (ubuntu-latest, contents: write, zero Estimator/installer code): verifies TAG draft and REQUIRED private RC
+#    draft (rc_tag) match byte for byte, fetches actual older public Latest, and encrypts staged files to HANDOFF_PUBLIC_KEY.
+# 2. `check` (3 OSes, environment: build, contents: read): decrypts in a dedicated HANDOFF_KEY-only step, runs release_gate.py,
+#    signing gates, independent 3-OS VM E2E + human-signoff.json verification against private Estimator/e2e, and full 3-OS
+#    hosted preflight on the exact final files — with ZERO release-creation permissions.
+# 3. `approval-brief` (ubuntu-latest, contents: read): runs BEFORE Tim's approval. Cryptographically verifies latest.json.sig
+#    against signing-policy.json (if present) and posts the hash-bound pre-approval review brief to $GITHUB_STEP_SUMMARY.
+# 4. `publish` (ubuntu-latest, environment: ship — required reviewer Tim; sole holder of RELEASES_DEPLOY_KEY): runs ONLY
+#    after Tim's single approval tap, re-verifies every draft & RC hash and signed update note fresh, pushes immutable vX.Y.Z
+#    tag, and publishes Latest.
+run-name: Ship ${{ inputs.tag }} from ${{ inputs.rc_tag }}
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: Draft release to check and publish, by its public tag (v5.x.y)
         required: true
-      prerelease_tag:
-        description: Optional human-tested pre-release tag (test-v5.x.y-rcN) whose installer hashes must match byte for byte
-        required: false
-        default: ''
+      rc_tag:
+        description: Required private human-tested RC draft tag (rc-v5.x.y-N) whose installers match byte for byte
+        required: true
 
 permissions:
   contents: read
 
 concurrency: ship
 
-env:  # GH_TOKEN only where nothing from the draft has run yet: the draft's installer never sees a write token
+env:
   TAG: ${{ inputs.tag }}
-  PRERELEASE_TAG: ${{ inputs.prerelease_tag }}
+  RC_TAG: ${{ inputs.rc_tag }}
 
 jobs:
+  stage:
+    # Trusted draft transfer only: runs zero Estimator or installer code; encrypts staged files for read-only check legs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # only to read private drafts
+    outputs:
+      prev_tag: ${{ steps.stage.outputs.prev_tag }}
+      prev_seq: ${{ steps.stage.outputs.prev_seq }}
+      has_update_note: ${{ steps.stage.outputs.has_update_note }}
+    steps:
+      - name: Validate draft, required private RC draft, actual older Latest, and encrypt staged files
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOFF_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA0PqK1QX3ROdNYM1If1MI
+            95j8bNyR1ytSVsMU6jNgGxq9xsRYg1hENK52J0XS5qw9CCR25dXBicRivgh5UZkN
+            gL7xqxO+TQZUuf7jIRvaOHEI1wOwyWZZw1M28AQGL14Jc1JXWtCrs8G42gCwqiiU
+            A4af3WXsbyTbtDbUH/j50y9L7YvD3Yd2ipNiyg4W/FKbyDeAnuJpMGz8u7pLoB4K
+            x6HjK93KGbtvWfeSlMSJcN2TW/I412CWuzlbn9bPhrAkWOIaqRF2Wm2HCAeuC7Y0
+            fIOnj12EVuPXMiGNEXKpbM6dOciUcZ9lOntqy25rMdGzOWWUy5XoQnZ9mriJ7qwP
+            9f9C7Cs4SLrHbhH0cWzg2a7wtOxFeey85yzuXbzoVxG+miECfycP+nhVBgIp4oos
+            Ca+yktFegjksJrcSY5ebn4bNBWjK6jilrforzwDLBeteFG2pQVcA22rJOaD7ou2+
+            QsPEjc+x4LUXaK2Kn6sHHMOKz5q6dWwAEadGnJpDUZvdrTWZr05sMajvcofZVSBF
+            DH/wiBwpWwZ2gHJtqxbW5HHMFUPo/gxWG0BUIs928gPFPdLpQFU7xs8zubEUUPR0
+            zsrmFMfYEIZRKKg8k2v+0z8ZUNsWDhUtFOJ4/dCUg7sqnjX84SnI1cHggWFPrQdn
+            SFOck5pfpwpdgfN81Id39DMCAwEAAQ==
+            -----END PUBLIC KEY-----
+        run: |
+          set -euo pipefail
+          echo "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Give the draft its public tag (v5.x.y) first, not: $TAG"; exit 1; }
+          echo "$RC_TAG" | grep -qxE 'rc-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || { echo "::error::Required rc_tag must match rc-vX.Y.Z-N, not: $RC_TAG"; exit 1; }
+          [[ "$RC_TAG" == "rc-${TAG}-"* ]] || { echo "::error::rc_tag $RC_TAG does not match target tag $TAG"; exit 1; }
+
+          tag_json="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets)"
+          test "$(printf '%s' "$tag_json" | jq -r '.isDraft')" = true
+          assets="$(printf '%s' "$tag_json" | jq -r '[.assets[].name] | sort | join(" ")')"
+          installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
+          [ "$assets" = "$installers" ] || [ "$assets" = "$installers latest.json latest.json.sig" ] || {
+            echo "::error::The draft must hold exactly the 7 installer/hash files and optionally latest.json(.sig), not: $assets"; exit 1
+          }
+
+          rc_json="$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          echo "$latest" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Actual public Latest tag is missing or invalid: $latest"; exit 1; }
+
+          mkdir -p "$RUNNER_TEMP/plain" "$RUNNER_TEMP/handoff"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/plain"
+
+          # Verify sidecars, build staged.meta.json & staged.sha256, and cross-check RC private draft byte for byte.
+          python3 -I - "$RUNNER_TEMP/plain" "$rc_json" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          d, rc = Path(sys.argv[1]), json.loads(sys.argv[2])
+          assert rc.get('isDraft') is True and rc.get('isPrerelease') is False, 'rc_tag must be a private draft release'
+          rc_names = sorted(a['name'] for a in rc.get('assets', []))
+          assert 'latest.json' not in rc_names and 'latest.json.sig' not in rc_names, 'RC draft must never hold latest.json'
+          rc_digests = {a['name']: (a.get('digest') or '').lower() for a in rc.get('assets', [])}
+          for name in ('TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg', 'TakeoffPal-Linux-x86_64.AppImage'):
+              got = hashlib.sha256((d / name).read_bytes()).hexdigest()
+              side = (d / f'{name}.sha256').read_text(encoding='utf-8').split()[0].lower()
+              assert got == side, f'{name} differs from its .sha256'
+          meta = {}
+          sha_lines = []
+          for p in sorted(d.iterdir()):
+              if p.is_file():
+                  raw = p.read_bytes()
+                  h = hashlib.sha256(raw).hexdigest()
+                  meta[p.name] = {'bytes': len(raw), 'sha256': h}
+                  sha_lines.append(f'{h}  {p.name}\n')
+          for name in ('TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg', 'TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz'):
+              assert rc_digests.get(name) == f'sha256:{meta[name]["sha256"]}', f'{name} differs from private RC draft ({rc_digests.get(name)!r} vs sha256:{meta[name]["sha256"]})'
+          (d / 'staged.meta.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
+          (d / 'staged.sha256').write_text(''.join(sha_lines), encoding='utf-8')
+          EOF
+
+          printf '%s\n' "$latest" > "$RUNNER_TEMP/plain/prev_tag"
+          prev_commit=""
+          git init -q "$RUNNER_TEMP/tagrepo"
+          if git -C "$RUNNER_TEMP/tagrepo" fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$latest:refs/tags/$latest" \
+             && [ "$(git -C "$RUNNER_TEMP/tagrepo" cat-file -t "refs/tags/$latest")" = tag ]; then
+            prev_commit="$(git -C "$RUNNER_TEMP/tagrepo" cat-file -p "refs/tags/$latest" | sed -n 's/^Estimator \([0-9a-f]\{40\}\)$/\1/p' | head -n 1)"
+          fi
+          [ -n "$prev_commit" ] && printf '%s\n' "$prev_commit" > "$RUNNER_TEMP/plain/prev" || : > "$RUNNER_TEMP/plain/prev"
+
+          prev_seq=""
+          if curl -fsSL -o "$RUNNER_TEMP/prev-latest.json" "https://github.com/$GITHUB_REPOSITORY/releases/download/$latest/latest.json" 2>/dev/null; then
+            prev_seq="$(python3 -I -c 'import json, sys; s = json.load(open(sys.argv[1])).get("sequence"); print(s if type(s) is int and s >= 1 else "", end="")' "$RUNNER_TEMP/prev-latest.json" || true)"
+          fi
+          printf '%s\n' "$prev_seq" > "$RUNNER_TEMP/plain/prev_seq"
+
+          printf '%s\n' "$HANDOFF_PUBLIC_KEY" > "$RUNNER_TEMP/handoff.pem"
+          openssl rand -hex 32 | tr -d '\r\n' > "$RUNNER_TEMP/key"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/handoff.pem" -pkeyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/key" -out "$RUNNER_TEMP/handoff/key"
+          for f in "$RUNNER_TEMP"/plain/*; do
+            openssl enc -aes-256-cbc -pbkdf2 -pass "file:$RUNNER_TEMP/key" -in "$f" -out "$RUNNER_TEMP/handoff/${f##*/}"
+          done
+          rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/handoff.pem"
+
+          {
+            echo "prev_tag=$latest"
+            echo "prev_seq=$prev_seq"
+            if [ -f "$RUNNER_TEMP/plain/latest.json" ]; then echo "has_update_note=true"; else echo "has_update_note=false"; fi
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ship-staged
+          if-no-files-found: error
+          path: ${{ runner.temp }}/handoff
+          retention-days: 1
+          compression-level: 0
+
   check:
+    needs: stage
     strategy:
       fail-fast: false
       matrix:
@@ -40,16 +160,13 @@ jobs:
     timeout-minutes: 40
     environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never holds RELEASES_DEPLOY_KEY
     permissions:
-      contents: write  # Only to read the draft release.
+      contents: read  # Zero release-creation permission where Estimator code and installers run.
     env:
       INSTALLER: ${{ matrix.installer }}
     defaults:
       run:
         shell: bash
     steps:
-      - name: Only a draft given its public tag (v5.x.y); renaming it needs write access, which Estimator's build token lacks
-        run: |
-          echo "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Give the draft its public tag (v5.x.y) first, not: $TAG"; exit 1; }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -58,25 +175,46 @@ jobs:
         run: |
           uv python install 3.12.14
           echo "PYTHON=$(uv python find 3.12.14)" >> "$GITHUB_ENV"
-      - name: Download the installer from the draft
+      - uses: actions/download-artifact@v4
+        with:
+          name: ship-staged
+          path: ${{ runner.temp }}/handoff
+      - name: Decrypt staged installer and verify SHA-256
         env:
-          GH_TOKEN: ${{ github.token }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this step reads it; removed before any Estimator or installer code runs
         run: |
-          test "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -p "$INSTALLER.sha256" -D "$RUNNER_TEMP/in"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/in" "$RUNNER_TEMP/tgz" "$RUNNER_TEMP/verified"
+          printf '%s\n' "$HANDOFF_KEY" > "$RUNNER_TEMP/handoff.pem"
+          chmod 600 "$RUNNER_TEMP/handoff.pem"
+          trap 'rm -f "$RUNNER_TEMP/handoff.pem"' EXIT
+          k="$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/handoff.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/key")"
+          rm -f "$RUNNER_TEMP/handoff.pem"
+          for name in staged.sha256 prev_tag prev; do
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/$name"
+          done
+          for name in "$INSTALLER" "$INSTALLER.sha256"; do
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/in/$name"
+          done
           if [ "$RUNNER_OS" = Linux ]; then
-            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k \
+              -in "$RUNNER_TEMP/handoff/TakeoffPal-Linux-x86_64.tar.gz" -out "$RUNNER_TEMP/tgz/TakeoffPal-Linux-x86_64.tar.gz"
           fi
-          cd "$RUNNER_TEMP/in"
-          "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
-          mkdir "$RUNNER_TEMP/verified"
-          "$PYTHON" -I -c "import glob, hashlib, os, sys; open(sys.argv[1] + '/verified/sha256', 'w', newline='\n').writelines(hashlib.sha256(open(p, 'rb').read()).hexdigest() + '  ' + os.path.basename(p) + '\n' for d in ('in', 'tgz') for p in glob.glob(f'{sys.argv[1]}/{d}/*'))" "$RUNNER_TEMP"
-          cd "$GITHUB_WORKSPACE"
-          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)"
-          echo "$latest" > "$RUNNER_TEMP/prev_tag"
-          if [ -n "$latest" ] && git fetch -q --depth=1 origin "refs/tags/$latest:refs/tags/$latest" && [ "$(git cat-file -t "refs/tags/$latest")" = tag ]; then
-            git cat-file -p "refs/tags/$latest" | sed -n 's/^Estimator \([0-9a-f]\{40\}\)$/\1/p' | head -n 1 > "$RUNNER_TEMP/prev"
-          fi
+          rm -rf "$RUNNER_TEMP/handoff"
+          "$PYTHON" -I - "$RUNNER_TEMP" "$INSTALLER" <<'EOF'
+          import glob, hashlib, os, sys
+          root, inst = sys.argv[1], sys.argv[2]
+          staged = dict(line.split()[:2][::-1] for line in open(f'{root}/staged.sha256', encoding='utf-8') if line.strip())
+          lines = []
+          for d in ('in', 'tgz'):
+              for p in sorted(glob.glob(f'{root}/{d}/*')):
+                  name = os.path.basename(p)
+                  got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+                  assert staged.get(name) == got, f'{name} differs from staged hash'
+                  lines.append(f'{got}  {name}\n')
+          assert hashlib.sha256(open(f'{root}/in/{inst}', 'rb').read()).hexdigest() == open(f'{root}/in/{inst}.sha256', encoding='utf-8').read().split()[0]
+          open(f'{root}/verified/sha256', 'w', encoding='utf-8', newline='\n').writelines(lines)
+          EOF
 
       - name: Mac gate - signing-policy.json and the DMG decide; a signed DMG must be the LLC's, notarized and stapled
         if: runner.os == 'macOS'
@@ -97,6 +235,7 @@ jobs:
           else
             echo "::error::signing-policy.json requires a signed Mac DMG"; exit 1
           fi
+
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -105,15 +244,17 @@ jobs:
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git clone -q --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
+
       - name: Release gate
         run: |
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
+
       - name: Fresh-install E2E record - a front-end change needs a real person's passing record for this platform
-        run: |  # this build's commit from its own build-manifest.json (the gate's unpack); prior Latest from prev_tag
+        run: |  # verifies private Estimator/e2e/<tag>/<platform>.json + human-signoff.json bound to RC_TAG and all 3 hashes
           # shellcheck disable=SC2016 # $PLUGINSDIR is a literal folder name in the Windows unpack
-          new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
+          new="$("$PYTHON" -I -c 'import glob, json, pathlib, shutil, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; feed = pathlib.Path(m).parent / "app" / "update-feed.json"; (shutil.copyfile(feed, pathlib.Path(sys.argv[2]) / "update-feed.json") if feed.is_file() else None); print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate" "$RUNNER_TEMP/verified")"
           echo "$new" > "$RUNNER_TEMP/verified/commit"
           prev="$(cat "$RUNNER_TEMP/prev" 2> /dev/null || true)"
           prev_tag="$(cat "$RUNNER_TEMP/prev_tag" 2> /dev/null || true)"
@@ -123,14 +264,17 @@ jobs:
           fi
           echo "Estimator ${prev:-unknown} to $new: $(wc -l < "$RUNNER_TEMP/changed.txt") paths"
           case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
-          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" e2e \
-            --commit "$new" --previous-tag "$prev_tag" --summary "$RUNNER_TEMP/verified/e2e-summary.md"
-      - uses: actions/upload-artifact@v4  # before the install test runs the draft's code; publish needs all 3 commits equal
+          "$PYTHON" -I .github/check-e2e-record.py "$TAG" "$platform" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/changed.txt" \
+            "$RUNNER_TEMP/estimator/e2e" --commit "$new" --previous-tag "$prev_tag" --require-previous-tag \
+            --require-human-signoff --rc-tag "$RC_TAG" --public-summary "$RUNNER_TEMP/verified/e2e-summary.md"
+
+      - uses: actions/upload-artifact@v4  # before the install test runs the draft's code; approval-brief & publish need all 3 commits equal
         with:
           name: verified-${{ matrix.os }}
           path: ${{ runner.temp }}/verified/
           overwrite: true  # a re-run leg replaces its own record
           retention-days: 7
+
       - name: Windows gate - signing-policy.json and Setup.exe decide; a signed Setup.exe must be the LLC's, valid and timestamped
         if: runner.os == 'Windows'
         shell: pwsh
@@ -144,6 +288,7 @@ jobs:
           }
           & ./.github/windows/check-signature.ps1 $setup
           exit $LASTEXITCODE
+
       - name: The Linux .tar.gz holds exactly this AppImage, executable
         if: runner.os == 'Linux'
         run: |
@@ -155,6 +300,7 @@ jobs:
               inside = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
           assert inside == hashlib.sha256(open(sys.argv[2], 'rb').read()).hexdigest(), 'the .tar.gz holds another AppImage'
           EOF
+
       - name: Install, open, save and reopen
         if: runner.os == 'Windows'
         shell: pwsh
@@ -201,8 +347,122 @@ jobs:
             ${{ runner.temp }}/proof/logs/
           retention-days: 7
 
+  approval-brief:
+    # Runs BEFORE Tim's approval gate in `environment: ship`: verifies the signed update note (if present)
+    # and writes the hash-bound pre-approval brief into $GITHUB_STEP_SUMMARY so Tim approves the exact outcome once.
+    needs: [stage, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-*
+          path: ${{ runner.temp }}/verified
+      - uses: actions/download-artifact@v4
+        with:
+          name: ship-staged
+          path: ${{ runner.temp }}/handoff
+      - name: Decrypt staged metadata and optional update note
+        env:
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/meta"
+          printf '%s\n' "$HANDOFF_KEY" > "$RUNNER_TEMP/handoff.pem"
+          chmod 600 "$RUNNER_TEMP/handoff.pem"
+          trap 'rm -f "$RUNNER_TEMP/handoff.pem"' EXIT
+          k="$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/handoff.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/key")"
+          rm -f "$RUNNER_TEMP/handoff.pem"
+          for name in staged.meta.json staged.sha256; do
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/meta/$name"
+          done
+          if [ -f "$RUNNER_TEMP/handoff/latest.json" ] && [ -f "$RUNNER_TEMP/handoff/latest.json.sig" ]; then
+            for name in latest.json latest.json.sig; do
+              k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/meta/$name"
+            done
+          fi
+          rm -rf "$RUNNER_TEMP/handoff"
+      - name: Verify cross-leg agreement, signed update note, and post pre-approval summary
+        env:
+          PREV_TAG: ${{ needs.stage.outputs.prev_tag }}
+          PREV_SEQ: ${{ needs.stage.outputs.prev_seq }}
+          HAS_UPDATE_NOTE: ${{ needs.stage.outputs.has_update_note }}
+        run: |
+          set -euo pipefail
+          legs=("$RUNNER_TEMP"/verified/verified-*)
+          commit="$(sort -u "$RUNNER_TEMP"/verified/verified-*/commit)"
+          [ "${#legs[@]}" = 3 ] && [ "$(printf '%s\n' "$commit" | wc -l)" -eq 1 ] && [ -n "$commit" ] || {
+            echo "::error::The check legs did not all verify one Estimator commit: $commit"; exit 1
+          }
+          # Cross-check verified-* hashes against staged.meta.json
+          python3 -I - "$RUNNER_TEMP/meta/staged.meta.json" "$RUNNER_TEMP"/verified/verified-*/sha256 <<'EOF'
+          import json, sys
+          meta = json.loads(open(sys.argv[1], encoding='utf-8').read())
+          seen = {}
+          for path in sys.argv[2:]:
+              for line in open(path, encoding='utf-8'):
+                  if line.strip():
+                      h, name = line.split()[:2]
+                      assert name in meta and meta[name]['sha256'] == h, f'{name} mismatch between check leg and stage'
+                      seen[name] = h
+          for required in ('TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg', 'TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz'):
+              assert required in seen, f'missing verified hash for {required}'
+          EOF
+
+          if [ "$HAS_UPDATE_NOTE" = true ]; then
+            args=(--note "$RUNNER_TEMP/meta/latest.json" --sig "$RUNNER_TEMP/meta/latest.json.sig"
+                  --policy .github/signing-policy.json --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+                  --commit "$commit" --assets-meta "$RUNNER_TEMP/meta/staged.meta.json"
+                  --summary "$RUNNER_TEMP/note-summary.md")
+            [ -n "$PREV_SEQ" ] && args+=(--min-sequence "$PREV_SEQ")
+            for feed in "$RUNNER_TEMP"/verified/verified-*/update-feed.json; do
+              [ -f "$feed" ] && args+=(--stamped-feed "$feed")
+            done
+            uv run -q --no-project --with cryptography==50.0.1 python -I .github/check-update-note.py "${args[@]}"
+          fi
+
+          {
+            echo "## Pre-Approval Review Brief — Ready for Tim's single approval tap"
+            echo ""
+            echo "Approve the **\`publish\`** job in \`environment: ship\` ONLY if the exact hashes below match the reviewed candidate."
+            echo ""
+            echo "- **Target release:** \`$TAG\` (upgrading from \`$PREV_TAG\`)"
+            echo "- **Matched private RC draft:** \`$RC_TAG\` (verified byte-for-byte match)"
+            echo "- **Estimator commit:** \`$commit\`"
+            echo "- **Hosted 3-OS preflight (Windows, macOS, Linux):** PASS on these exact final files"
+            echo "- **Private E2E proof, screenshots, receipts & human sign-off:** \`Timothy-design77/Estimator\` -> \`e2e/$TAG/\`"
+            if [ -f "$RUNNER_TEMP/note-summary.md" ]; then
+              cat "$RUNNER_TEMP/note-summary.md"
+            else
+              echo "- **Update note (\`latest.json\`):** absent (passive auto-update will not offer this build)"
+            fi
+            echo ""
+            echo "### Exact final installer hashes bound to this approval"
+            echo ""
+            echo "| File | Bytes | SHA-256 |"
+            echo "|---|---:|---|"
+            python3 -I - "$RUNNER_TEMP/meta/staged.meta.json" <<'EOF'
+          import json, sys
+          meta = json.loads(open(sys.argv[1], encoding='utf-8').read())
+          for name in ('TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg', 'TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz'):
+              row = meta[name]
+              print(f"| \`{name}\` | {row['bytes']} | \`{row['sha256']}\` |")
+          EOF
+            echo ""
+            echo "### Verified independent 3-OS E2E & human sign-off (public-safe summary)"
+            for summary in "$RUNNER_TEMP"/verified/verified-*/e2e-summary.md; do
+              [ -f "$summary" ] && cat "$summary"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
   publish:
-    needs: check
+    needs: [stage, check, approval-brief]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: ship  # required reviewer: Tim; sole environment holding RELEASES_DEPLOY_KEY
@@ -214,6 +474,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - uses: actions/download-artifact@v4
         with:
           pattern: verified-*
@@ -224,65 +485,39 @@ jobs:
           commit="$(sort -u "$RUNNER_TEMP"/verified/verified-*/commit)"
           [ "${#legs[@]}" = 3 ] && [ "$(printf '%s\n' "$commit" | wc -l)" -eq 1 ] && [ -n "$commit" ] || { echo "::error::The check legs did not all verify one Estimator commit: $commit"; exit 1; }
           echo "$commit" > "$RUNNER_TEMP/commit"
+          echo "$RC_TAG" | grep -qxE 'rc-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || { echo "::error::Required rc_tag must match rc-vX.Y.Z-N: $RC_TAG"; exit 1; }
+          [[ "$RC_TAG" == "rc-${TAG}-"* ]] || { echo "::error::rc_tag $RC_TAG does not match target tag $TAG"; exit 1; }
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/again"
           cd "$RUNNER_TEMP/again"
           cat "$RUNNER_TEMP"/verified/verified-*/sha256 | sha256sum --strict -c || { echo "::error::The draft changed after the check job verified it"; exit 1; }
-          if [ -n "${PRERELEASE_TAG:-}" ]; then
-            echo "$PRERELEASE_TAG" | grep -qxE 'test-v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+' || { echo "::error::Invalid prerelease_tag: $PRERELEASE_TAG"; exit 1; }
-            pre_json="$(gh release view "$PRERELEASE_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"
-            python3 -I - "$RUNNER_TEMP/again" "$pre_json" <<'EOF'
+          rc_json="$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"
+          python3 -I - "$RUNNER_TEMP/again" "$rc_json" <<'EOF'
           import hashlib, json, sys
           from pathlib import Path
           d, meta = Path(sys.argv[1]), json.loads(sys.argv[2])
-          assert meta.get('isDraft') is False and meta.get('isPrerelease') is True, 'prerelease_tag must be a published pre-release'
+          assert meta.get('isDraft') is True and meta.get('isPrerelease') is False, 'rc_tag must be a private draft release'
           digests = {a['name']: (a.get('digest') or '').lower() for a in meta.get('assets', [])}
           for name in ('TakeoffPal-Setup.exe', 'TakeoffPal-Mac-arm64.dmg', 'TakeoffPal-Linux-x86_64.AppImage', 'TakeoffPal-Linux-x86_64.tar.gz'):
               sha = hashlib.sha256((d / name).read_bytes()).hexdigest()
-              assert digests.get(name) == f'sha256:{sha}', f'{name} differs from pre-release ({digests.get(name)!r} vs sha256:{sha})'
+              assert digests.get(name) == f'sha256:{sha}', f'{name} differs from private RC draft ({digests.get(name)!r} vs sha256:{sha})'
           EOF
-          fi
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          PREV_SEQ: ${{ needs.stage.outputs.prev_seq }}
         run: |
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
           installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
           [ "$assets" = "$installers" ] || [ "$assets" = "$installers latest.json latest.json.sig" ] || { echo "::error::The draft must hold exactly the three installers, their .sha256 files, the Linux .tar.gz and optionally latest.json(.sig), not: $assets"; exit 1; }
           if [ "$assets" != "$installers" ]; then
-          python3 -I - "$RUNNER_TEMP/again" "$GITHUB_REPOSITORY" "$TAG" <<'EOF'
-          from datetime import datetime
-          import json, sys
-          d, repo, tag = sys.argv[1:]
-          note = json.load(open(f"{d}/latest.json"))
-          w = note["windows"]
-          url = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Setup.exe"
-          assert w["url"].lower() == url.lower(), f"latest.json windows url {w['url']!r} is not {url}"
-          sha = open(f"{d}/TakeoffPal-Setup.exe.sha256").read().split()[0]
-          assert w["sha256"].lower() == sha.lower(), f"latest.json windows sha256 {w['sha256']!r} is not {sha}"
-          if "mac" in note:
-              policy = json.load(open(".github/signing-policy.json"))
-              assert policy["mac"] == "required", 'latest.json names mac, but signing-policy.json mac is not "required"'
-              m = note["mac"]
-              murl = f"https://github.com/{repo}/releases/download/{tag}/TakeoffPal-Mac-arm64.dmg"
-              assert m["url"].lower() == murl.lower(), f"latest.json mac url {m['url']!r} is not {murl}"
-              msha = open(f"{d}/TakeoffPal-Mac-arm64.dmg.sha256").read().split()[0]
-              assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
-          if "rollout" in note:
-              r = note["rollout"]
-              assert isinstance(r, dict), "rollout must be an object"
-              start = r.get("start_utc")
-              assert isinstance(start, str) and start.endswith("Z"), f"rollout.start_utc must be UTC ISO-8601: {start!r}"
-              datetime.fromisoformat(start.replace("Z", "+00:00"))
-              stages = r.get("stages")
-              assert isinstance(stages, list) and stages, "rollout.stages must be a non-empty list"
-              prev_h, prev_p = -1, -1
-              for stage in stages:
-                  assert isinstance(stage, dict), f"rollout stage must be an object: {stage!r}"
-                  h, p = stage.get("hours"), stage.get("percent")
-                  assert type(h) is int and h >= 0 and h > prev_h, f"rollout hours must strictly increase: {stage!r}"
-                  assert type(p) is int and 0 <= p <= 100 and p >= prev_p, f"rollout percent must be non-decreasing 0..100: {stage!r}"
-                  prev_h, prev_p = h, p
-          EOF
+            args=(--note "$RUNNER_TEMP/again/latest.json" --sig "$RUNNER_TEMP/again/latest.json.sig"
+                  --policy .github/signing-policy.json --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+                  --commit "$(cat "$RUNNER_TEMP/commit")" --assets-dir "$RUNNER_TEMP/again")
+            [ -n "$PREV_SEQ" ] && args+=(--min-sequence "$PREV_SEQ")
+            for feed in "$RUNNER_TEMP"/verified/verified-*/update-feed.json; do
+              [ -f "$feed" ] && args+=(--stamped-feed "$feed")
+            done
+            uv run -q --no-project --with cryptography==50.0.1 python -I .github/check-update-note.py "${args[@]}"
           fi
           GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" git -c user.name=Ship -c user.email=ship@users.noreply.github.com \
             tag -a "$TAG" -m "Estimator $(cat "$RUNNER_TEMP/commit")"
@@ -292,14 +527,8 @@ jobs:
           rm "$RUNNER_TEMP/releases-key"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
           {
-            echo "## Published Takeoff Pal $TAG as Latest"
+            echo "## Published Takeoff Pal \`$TAG\` as Latest"
             echo ""
             echo "- **Estimator commit:** \`$(cat "$RUNNER_TEMP/commit")\`"
-            if [ -n "${PRERELEASE_TAG:-}" ]; then
-              echo "- **Matched human-tested pre-release:** \`$PRERELEASE_TAG\`"
-            fi
-            echo ""
-            for summary in "$RUNNER_TEMP"/verified/verified-*/e2e-summary.md; do
-              [ -f "$summary" ] && cat "$summary" && echo ""
-            done
+            echo "- **Matched private RC draft:** \`$RC_TAG\`"
           } >> "$GITHUB_STEP_SUMMARY"

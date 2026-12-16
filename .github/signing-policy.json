@@ -3,5 +3,6 @@
   "windows": "optional",
   "mac": "optional",
   "apple_team_id": "",
-  "signer": "TakeoffPal LLC"
+  "signer": "TakeoffPal LLC",
+  "update_public_key": "AG5S/b6FWUAkhcCQg9AURS22uXSqneJt1bcYjtaU22U="
 }

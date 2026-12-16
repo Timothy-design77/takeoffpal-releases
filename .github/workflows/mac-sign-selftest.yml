@@ -13,6 +13,7 @@ on:
       - .github/macos-entitlements.plist
       - .github/signing-policy.json
       - .github/check-e2e-record.py
+      - .github/check-update-note.py
       - .github/tests/**
       - .github/workflows/**
   workflow_dispatch:
@@ -39,8 +40,8 @@ jobs:
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
       - name: Ship's E2E record step
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
-      - name: Release hardening, airgap, pre-release and rollback tests
-        run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_release_hardening.py
+      - name: Release hardening, airgap, update-note crypto, private RC and rollback tests
+        run: uv run -q --no-project --with pyyaml==6.0.2 --with cryptography==50.0.1 python -I .github/tests/test_release_hardening.py
       - name: Site health check
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_site_health.py
       - name: Workflow lint

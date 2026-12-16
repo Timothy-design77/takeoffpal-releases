@@ -1,16 +1,24 @@
 name: Build
-# The three installers of one Estimator combo/v5.2.0 commit, into a draft release tagged build-<commit8>. Started by
-# Estimator's Installers workflow after each merge into r/app-release (workflow_dispatch, main's copy of this file, so
-# the ship environment's read key is allowed). Publishes nothing: give the draft its public tag, plain v<version>
-# (gh release edit build-<commit8> --tag v5.x.y), then run Ship as before.
-# The build jobs run Estimator's code with read-only access; only the draft job, which runs none of it, can write.
-# If any job fails, start Build again for the commit (not Re-run failed jobs): the draft job puts the Mac zip back.
+# The three installers of one Estimator combo/v5.2.0 commit, into a private draft release tagged build-<commit8>.
+# Started by Estimator's Installers workflow or workflow_dispatch. Publishes nothing.
+# Airgap:
+# - `linux` and `windows` run Estimator's build code in `environment: build` (read-only ESTIMATOR_DEPLOY_KEY only;
+#   zero publish or signing keys; read-only contents permission). When `sequence` is set, they stamp app/update-feed.json
+#   using ONLY the public key in .github/signing-policy.json (never the update signing private key).
+# - `draft` runs zero Estimator code, decrypts the encrypted handoff, and writes private draft build-<commit8>.
+# - `mac` wraps the Mac zip into a DMG on the same private draft.
+# - `preflight` calls install-test.yml: its `stage` job transfers the private draft encrypted to `install`, which runs
+#   the installers on all 3 OSes with read-only contents permission and zero publish credentials.
 on:
   workflow_dispatch:
     inputs:
       commit:
         description: Estimator commit on combo/v5.2.0 (40 characters)
         required: true
+      sequence:
+        description: Optional positive integer update-feed sequence (stamps app/update-feed.json; blank = unstamped)
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -19,6 +27,7 @@ concurrency: build-${{ inputs.commit }}
 
 env:
   COMMIT: ${{ inputs.commit }}
+  FEED_SEQUENCE: ${{ inputs.sequence }}
 
 defaults:
   run:
@@ -29,9 +38,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees Ship's publish or signing keys
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.estimator.outputs.version }}
     steps: &steps  # the Windows job runs these same steps
+      - uses: actions/checkout@v4
+        with:
+          path: .releases
+          persist-credentials: false  # read .github/signing-policy.json only; never leave a token on disk
       - name: Estimator at the commit, which must be on combo/v5.2.0
         id: estimator
         env:
@@ -39,6 +54,9 @@ jobs:
         run: |
           set -eu
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
+          if [ -n "$FEED_SEQUENCE" ]; then
+            echo "$FEED_SEQUENCE" | grep -qxE '[1-9][0-9]*' || { echo "::error::sequence must be a positive integer, not: $FEED_SEQUENCE"; exit 1; }
+          fi
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git clone -q -c core.autocrlf=false --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
@@ -57,7 +75,15 @@ jobs:
       - name: Build the installers (Linux and Mac app on Linux; the Windows Setup on Windows)
         env:
           KIND: ${{ runner.os == 'Windows' && 'windows' || 'unix' }}
-        run: '"$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"'
+        run: |
+          set -euo pipefail
+          if [ -n "$FEED_SEQUENCE" ]; then
+            pub="$("$PYTHON" -I -c 'import json, sys; k = json.load(open(sys.argv[1]))["update_public_key"].strip(); assert k; print(k, end="")' .releases/.github/signing-policy.json)"
+            export ESTIMATOR_FEED_URL="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json"
+            export ESTIMATOR_FEED_PUBLIC_KEY="$pub"
+            export ESTIMATOR_FEED_SEQUENCE="$FEED_SEQUENCE"
+          fi
+          "$PYTHON" -I -B "$RUNNER_TEMP/estimator/scripts/build_installers.py" "$KIND" "$RUNNER_TEMP/out"
       - name: Encrypt the installers for the draft job (a run's artifacts are public; only the draft job can read these)
         env:
           HANDOFF_PUBLIC_KEY: |
@@ -96,6 +122,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees Ship's publish or signing keys
+    permissions:
+      contents: read
     steps: *steps
 
   draft:
@@ -160,14 +188,15 @@ jobs:
       APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
   preflight:
-    # Automatic 3-OS hosted preflight (Windows, Linux, macOS) on the exact draft right after packaging.
-    # Catches broken installs before human testers or clean VM E2E touch it; never writes e2e/ records or publishes.
+    # Automatic 3-OS hosted preflight (Windows, Linux, macOS) on the exact private draft right after packaging.
+    # install-test.yml isolates draft download in a zero-code `stage` job and runs all installers with contents: read.
     needs: [draft, mac]
     permissions:
-      contents: write  # Only to download the draft release inside install-test.yml.
+      contents: write  # Passed only to install-test.yml:stage (draft transfer); install-test.yml:install uses contents: read
     uses: ./.github/workflows/install-test.yml
     with:
       tag: ${{ needs.draft.outputs.tag }}
       expect: open
     secrets:
       TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
+      HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}

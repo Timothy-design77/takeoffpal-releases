@@ -1,39 +1,124 @@
 name: Pre-release
-# Separate human-tester channel, completely airgapped from public Latest and the auto-update feed.
-# Promotes one verified Build draft (build-<commit8>) to a GitHub Pre-release tagged test-v<version>-rc<N>
-# (never v*, never Latest, never latest.json) ONLY after all 3 OSes pass release_gate.py and independent
-# installed-build E2E records (e2e/<target_version>/<platform>.json) tied to the exact installer SHA-256s.
-# Holds ZERO Ship publish credentials (never uses environment: ship or RELEASES_DEPLOY_KEY).
+# Private human-tester RC channel, strictly airgapped from public releases, Latest, and the auto-update feed.
+# NEVER publishes a public release on this public repository: promotes one verified Build draft (build-<commit8>)
+# ONLY into a PRIVATE GitHub Draft release (rc-v<version>-<N>, isDraft == true, never Latest, never latest.json).
+# Customers cannot see private drafts, tester details, screenshots, or receipt IDs (E2E proof lives in private Estimator).
+# Airgap:
+# - `stage` (ubuntu-latest, contents: write, zero Estimator/installer code) validates the draft, encrypts files to HANDOFF_PUBLIC_KEY.
+# - `verify` (3 OSes, environment: build, contents: read) runs release_gate.py and check-e2e-record.py against private Estimator/e2e
+#   with zero release-creation permission.
+# - `create-rc-draft` (ubuntu-latest, contents: write, zero Ship credentials) creates ONLY a private draft and asserts that
+#   isDraft == true, Latest did not change, and the public release count did not change.
 on:
   workflow_dispatch:
     inputs:
       draft_tag:
-        description: Build draft tag to promote to human testers (build-<commit8>)
+        description: Build draft tag to promote to private human-tester RC draft (build-<commit8>)
         required: true
-      prerelease_tag:
-        description: Pre-release tag for human testers (test-v5.x.y-rc1; never v*)
+      rc_tag:
+        description: Private RC draft tag for human testers (rc-v5.x.y-1; never v*, never published publicly)
         required: true
       target_version:
-        description: Target release version whose e2e/v5.x.y/ records match this draft (v5.x.y)
+        description: Target release version whose private Estimator e2e/v5.x.y/ records match this draft (v5.x.y)
         required: true
       notes:
-        description: Short plain-English summary of what changed for human testers
+        description: Optional short plain-English summary of what changed for human testers
         required: false
         default: ''
 
 permissions:
   contents: read
 
-concurrency: prerelease-${{ inputs.prerelease_tag }}
+concurrency: prerelease-${{ inputs.rc_tag }}
 
 env:
   DRAFT_TAG: ${{ inputs.draft_tag }}
-  PRERELEASE_TAG: ${{ inputs.prerelease_tag }}
+  RC_TAG: ${{ inputs.rc_tag }}
   TARGET_VERSION: ${{ inputs.target_version }}
   TESTER_NOTES: ${{ inputs.notes }}
 
 jobs:
+  stage:
+    # Trusted draft transfer only: runs zero Estimator or installer code; encrypts handoff artifacts.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write  # only to read private drafts
+    steps:
+      - name: Validate tags, private draft assets, actual older Latest, and encrypt staged files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOFF_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA0PqK1QX3ROdNYM1If1MI
+            95j8bNyR1ytSVsMU6jNgGxq9xsRYg1hENK52J0XS5qw9CCR25dXBicRivgh5UZkN
+            gL7xqxO+TQZUuf7jIRvaOHEI1wOwyWZZw1M28AQGL14Jc1JXWtCrs8G42gCwqiiU
+            A4af3WXsbyTbtDbUH/j50y9L7YvD3Yd2ipNiyg4W/FKbyDeAnuJpMGz8u7pLoB4K
+            x6HjK93KGbtvWfeSlMSJcN2TW/I412CWuzlbn9bPhrAkWOIaqRF2Wm2HCAeuC7Y0
+            fIOnj12EVuPXMiGNEXKpbM6dOciUcZ9lOntqy25rMdGzOWWUy5XoQnZ9mriJ7qwP
+            9f9C7Cs4SLrHbhH0cWzg2a7wtOxFeey85yzuXbzoVxG+miECfycP+nhVBgIp4oos
+            Ca+yktFegjksJrcSY5ebn4bNBWjK6jilrforzwDLBeteFG2pQVcA22rJOaD7ou2+
+            QsPEjc+x4LUXaK2Kn6sHHMOKz5q6dWwAEadGnJpDUZvdrTWZr05sMajvcofZVSBF
+            DH/wiBwpWwZ2gHJtqxbW5HHMFUPo/gxWG0BUIs928gPFPdLpQFU7xs8zubEUUPR0
+            zsrmFMfYEIZRKKg8k2v+0z8ZUNsWDhUtFOJ4/dCUg7sqnjX84SnI1cHggWFPrQdn
+            SFOck5pfpwpdgfN81Id39DMCAwEAAQ==
+            -----END PUBLIC KEY-----
+        run: |
+          set -euo pipefail
+          echo "$DRAFT_TAG" | grep -qxE 'build-[0-9a-f]{8}' || { echo "::error::draft_tag must be build-<commit8>, not: $DRAFT_TAG"; exit 1; }
+          echo "$RC_TAG" | grep -qxE 'rc-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || { echo "::error::rc_tag must match rc-vX.Y.Z-N, not: $RC_TAG"; exit 1; }
+          echo "$TARGET_VERSION" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::target_version must match vX.Y.Z, not: $TARGET_VERSION"; exit 1; }
+          [[ "$RC_TAG" == "rc-${TARGET_VERSION}-"* ]] || { echo "::error::$RC_TAG does not match target_version $TARGET_VERSION"; exit 1; }
+
+          test "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          if existing="$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "$existing" = true ] || { echo "::error::$RC_TAG already exists as a published release"; exit 1; }
+          fi
+          assets="$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | sort | join(" ")')"
+          expected_files=(
+            TakeoffPal-Linux-x86_64.AppImage
+            TakeoffPal-Linux-x86_64.AppImage.sha256
+            TakeoffPal-Linux-x86_64.tar.gz
+            TakeoffPal-Mac-arm64.dmg
+            TakeoffPal-Mac-arm64.dmg.sha256
+            TakeoffPal-Setup.exe
+            TakeoffPal-Setup.exe.sha256
+          )
+          expected="${expected_files[*]}"
+          [ "$assets" = "$expected" ] || { echo "::error::RC drafts must hold only the 7 installer/hash assets (never latest.json): $assets"; exit 1; }
+
+          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          echo "$latest" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Actual public Latest tag is missing or invalid: $latest"; exit 1; }
+
+          mkdir -p "$RUNNER_TEMP/plain" "$RUNNER_TEMP/handoff"
+          gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/plain"
+          (
+            cd "$RUNNER_TEMP/plain"
+            for f in TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.AppImage; do
+              sha256sum --strict -c "$f.sha256"
+            done
+            sha256sum "${expected_files[@]}" > staged.sha256
+          )
+          printf '%s\n' "$latest" > "$RUNNER_TEMP/plain/prev_tag"
+
+          printf '%s\n' "$HANDOFF_PUBLIC_KEY" > "$RUNNER_TEMP/handoff.pem"
+          openssl rand -hex 32 | tr -d '\r\n' > "$RUNNER_TEMP/key"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/handoff.pem" -pkeyopt rsa_padding_mode:oaep \
+            -in "$RUNNER_TEMP/key" -out "$RUNNER_TEMP/handoff/key"
+          for f in "$RUNNER_TEMP"/plain/*; do
+            openssl enc -aes-256-cbc -pbkdf2 -pass "file:$RUNNER_TEMP/key" -in "$f" -out "$RUNNER_TEMP/handoff/${f##*/}"
+          done
+          rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/handoff.pem"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prerelease-staged
+          if-no-files-found: error
+          path: ${{ runner.temp }}/handoff
+          retention-days: 1
+          compression-level: 0
+
   verify:
+    needs: stage
     strategy:
       fail-fast: false
       matrix:
@@ -45,21 +130,13 @@ jobs:
     timeout-minutes: 30
     environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees RELEASES_DEPLOY_KEY
     permissions:
-      contents: write  # only to read the draft release
+      contents: read  # Zero release-creation permission where Estimator code runs.
     env:
       INSTALLER: ${{ matrix.installer }}
     defaults:
       run:
         shell: bash
     steps:
-      - name: Enforce pre-release tag and draft format (never v*, never Latest)
-        run: |
-          set -eu
-          echo "$DRAFT_TAG" | grep -qxE 'build-[0-9a-f]{8}' || { echo "::error::draft_tag must be build-<commit8>, not: $DRAFT_TAG"; exit 1; }
-          echo "$PRERELEASE_TAG" | grep -qxE 'test-v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+' || { echo "::error::prerelease_tag must match test-vX.Y.Z-rcN, not: $PRERELEASE_TAG"; exit 1; }
-          echo "$TARGET_VERSION" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::target_version must match vX.Y.Z, not: $TARGET_VERSION"; exit 1; }
-          expected_prefix="test-${TARGET_VERSION}-rc"
-          [[ "$PRERELEASE_TAG" == "$expected_prefix"* ]] || { echo "::error::$PRERELEASE_TAG does not match target_version $TARGET_VERSION"; exit 1; }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -68,25 +145,46 @@ jobs:
         run: |
           uv python install 3.12.14
           echo "PYTHON=$(uv python find 3.12.14)" >> "$GITHUB_ENV"
-      - name: Download installer from draft and forbid auto-update feed files
+      - uses: actions/download-artifact@v4
+        with:
+          name: prerelease-staged
+          path: ${{ runner.temp }}/handoff
+      - name: Decrypt staged installer and verify SHA-256
         env:
-          GH_TOKEN: ${{ github.token }}
+          HANDOFF_KEY: ${{ secrets.HANDOFF_KEY }}  # only this step reads it; removed before any Estimator code runs
         run: |
           set -euo pipefail
-          test "$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
-          assets="$(gh release view "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | sort | join(" ")')"
-          expected="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
-          [ "$assets" = "$expected" ] || { echo "::error::Pre-release drafts must hold only the 7 installer/hash assets (never latest.json): $assets"; exit 1; }
-          gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -p "$INSTALLER" -p "$INSTALLER.sha256" -D "$RUNNER_TEMP/in"
+          mkdir -p "$RUNNER_TEMP/in" "$RUNNER_TEMP/tgz" "$RUNNER_TEMP/verified"
+          printf '%s\n' "$HANDOFF_KEY" > "$RUNNER_TEMP/handoff.pem"
+          chmod 600 "$RUNNER_TEMP/handoff.pem"
+          trap 'rm -f "$RUNNER_TEMP/handoff.pem"' EXIT
+          k="$(openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/handoff.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/handoff/key")"
+          rm -f "$RUNNER_TEMP/handoff.pem"
+          for name in staged.sha256 prev_tag; do
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/$name"
+          done
+          for name in "$INSTALLER" "$INSTALLER.sha256"; do
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k -in "$RUNNER_TEMP/handoff/$name" -out "$RUNNER_TEMP/in/$name"
+          done
           if [ "$RUNNER_OS" = Linux ]; then
-            gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -p TakeoffPal-Linux-x86_64.tar.gz -D "$RUNNER_TEMP/tgz"
+            k="$k" openssl enc -d -aes-256-cbc -pbkdf2 -pass env:k \
+              -in "$RUNNER_TEMP/handoff/TakeoffPal-Linux-x86_64.tar.gz" -out "$RUNNER_TEMP/tgz/TakeoffPal-Linux-x86_64.tar.gz"
           fi
-          cd "$RUNNER_TEMP/in"
-          "$PYTHON" -c "import hashlib, sys; assert hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest() == open(sys.argv[1] + '.sha256').read().split()[0], 'differs from its .sha256'" "$INSTALLER"
-          mkdir -p "$RUNNER_TEMP/verified"
-          "$PYTHON" -I -c "import glob, hashlib, os, sys; open(sys.argv[1] + '/verified/sha256', 'w', newline='\n').writelines(hashlib.sha256(open(p, 'rb').read()).hexdigest() + '  ' + os.path.basename(p) + '\n' for d in ('in', 'tgz') for p in glob.glob(f'{sys.argv[1]}/{d}/*'))" "$RUNNER_TEMP"
-          latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
-          echo "$latest" > "$RUNNER_TEMP/prev_tag"
+          rm -rf "$RUNNER_TEMP/handoff"
+          "$PYTHON" -I - "$RUNNER_TEMP" "$INSTALLER" <<'EOF'
+          import glob, hashlib, os, sys
+          root, inst = sys.argv[1], sys.argv[2]
+          staged = dict(line.split()[:2][::-1] for line in open(f'{root}/staged.sha256', encoding='utf-8') if line.strip())
+          lines = []
+          for d in ('in', 'tgz'):
+              for p in sorted(glob.glob(f'{root}/{d}/*')):
+                  name = os.path.basename(p)
+                  got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+                  assert staged.get(name) == got, f'{name} differs from staged hash'
+                  lines.append(f'{got}  {name}\n')
+          assert hashlib.sha256(open(f'{root}/in/{inst}', 'rb').read()).hexdigest() == open(f'{root}/in/{inst}.sha256', encoding='utf-8').read().split()[0]
+          open(f'{root}/verified/sha256', 'w', encoding='utf-8', newline='\n').writelines(lines)
+          EOF
       - name: Estimator at combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
@@ -102,18 +200,19 @@ jobs:
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
-      - name: Independent installed E2E record matches exact installer and commit
+      - name: Independent installed E2E record in private Estimator matches exact installer and commit
         run: |
           set -euo pipefail
           # shellcheck disable=SC2016 # $PLUGINSDIR is a literal folder name in the Windows unpack
           new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
           echo "$new" > "$RUNNER_TEMP/verified/commit"
           echo ALL > "$RUNNER_TEMP/changed.txt"
-          prev_tag="$(cat "$RUNNER_TEMP/prev_tag" 2>/dev/null || true)"
+          prev_tag="$(cat "$RUNNER_TEMP/prev_tag")"
           case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
           "$PYTHON" -I .github/check-e2e-record.py "$TARGET_VERSION" "$platform" "$RUNNER_TEMP/in/$INSTALLER" \
-            "$RUNNER_TEMP/changed.txt" e2e --commit "$new" --previous-tag "$prev_tag" \
-            --summary "$RUNNER_TEMP/verified/e2e-summary.md"
+            "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/estimator/e2e" --commit "$new" \
+            --previous-tag "$prev_tag" --require-previous-tag \
+            --public-summary "$RUNNER_TEMP/verified/e2e-summary.md"
       - name: The Linux .tar.gz holds exactly this AppImage, executable
         if: runner.os == 'Linux'
         run: |
@@ -132,11 +231,11 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  publish-prerelease:
-    needs: verify
+  create-rc-draft:
+    needs: [stage, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Deliberately NOT in environment: ship — zero access to RELEASES_DEPLOY_KEY or production v* tags.
+    # Deliberately NOT in environment: ship — zero access to RELEASES_DEPLOY_KEY or public releases.
     permissions:
       contents: write
     env:
@@ -146,49 +245,89 @@ jobs:
         with:
           pattern: prerelease-verified-*
           path: ${{ runner.temp }}/verified
-      - name: Verify draft still holds exact files and publish as GitHub Pre-release (never Latest)
+      - name: Re-verify draft hashes and stage PRIVATE RC draft (never public, never Latest)
         run: |
           set -euo pipefail
           legs=("$RUNNER_TEMP"/verified/prerelease-verified-*)
           commit="$(sort -u "$RUNNER_TEMP"/verified/prerelease-verified-*/commit)"
           [ "${#legs[@]}" = 3 ] && [ "$(printf '%s\n' "$commit" | wc -l)" -eq 1 ] && [ -n "$commit" ] || { echo "::error::Check legs did not all verify one commit: $commit"; exit 1; }
-          latest_before="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          latest_before="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          public_count_before="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false)] | length')"
+
           gh release download "$DRAFT_TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/again"
           if [ -e "$RUNNER_TEMP/again/latest.json" ] || [ -e "$RUNNER_TEMP/again/latest.json.sig" ]; then
-            echo "::error::Auto-update feed files (latest.json/.sig) are forbidden on a pre-release"; exit 1
+            echo "::error::Auto-update feed files (latest.json/.sig) are forbidden on an RC draft"; exit 1
           fi
           (cd "$RUNNER_TEMP/again" && cat "$RUNNER_TEMP"/verified/prerelease-verified-*/sha256 | sha256sum --strict -c) || {
             echo "::error::Draft changed after verify completed"; exit 1
           }
+
           {
-            echo "## Pre-release for human testers ($PRERELEASE_TAG)"
+            echo "## Private Human-Tester Release Candidate ($RC_TAG)"
             echo ""
-            echo "**Not public Latest.** Customers and the auto-updater never receive this build."
-            echo "- Source draft: \`$DRAFT_TAG\` (Estimator commit \`$commit\`)"
-            echo "- Target release: \`$TARGET_VERSION\`"
+            echo "**Private GitHub Draft only — never visible to customers, never Latest, never auto-update feed.**"
+            echo "- Source build draft: \`$DRAFT_TAG\`"
+            echo "- Estimator commit: \`$commit\`"
+            echo "- Target public release: \`$TARGET_VERSION\`"
+            echo "- Private E2E proof & screenshots: \`Timothy-design77/Estimator\` -> \`e2e/$TARGET_VERSION/\`"
             if [ -n "$TESTER_NOTES" ]; then
               echo ""
               echo "### What changed"
               echo "$TESTER_NOTES"
             fi
             echo ""
-            echo "### Automated 3-OS E2E proof"
+            echo "### Verified installer SHA-256s"
+            echo '```'
+            sort -u "$RUNNER_TEMP"/verified/prerelease-verified-*/sha256 | grep -v '\.sha256$'
+            echo '```'
+            echo ""
+            echo "### Human-tester sign-off before Ship"
+            echo "After testing these exact installers, record \`e2e/$TARGET_VERSION/human-signoff.json\` in private \`Timothy-design77/Estimator\` bound to \`$RC_TAG\`, commit \`$commit\`, and all three installer SHA-256s above."
+          } > "$RUNNER_TEMP/rc-notes.md"
+
+          if existing="$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [ "$existing" = true ] || { echo "::error::$RC_TAG is already published"; exit 1; }
+            gh release edit "$RC_TAG" -R "$GITHUB_REPOSITORY" --draft --prerelease=false \
+              --title "Takeoff Pal $TARGET_VERSION Private RC ($RC_TAG)" \
+              --notes-file "$RUNNER_TEMP/rc-notes.md"
+            gh release upload "$RC_TAG" -R "$GITHUB_REPOSITORY" --clobber \
+              "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe \
+              "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg \
+              "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.tar.gz
+          else
+            gh release create "$RC_TAG" -R "$GITHUB_REPOSITORY" \
+              --draft --prerelease=false \
+              --title "Takeoff Pal $TARGET_VERSION Private RC ($RC_TAG)" \
+              --notes-file "$RUNNER_TEMP/rc-notes.md" \
+              "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe \
+              "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg \
+              "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage.sha256 \
+              "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.tar.gz
+          fi
+
+          # Hard post-assertions: RC MUST remain a private draft; public releases and Latest MUST be unchanged.
+          test "$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          latest_after="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          public_count_after="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false)] | length')"
+          [ "$latest_before" = "$latest_after" ] || { echo "::error::Latest changed unexpectedly ($latest_before -> $latest_after)"; exit 1; }
+          [ "$public_count_before" = "$public_count_after" ] || { echo "::error::Public release count changed ($public_count_before -> $public_count_after)"; exit 1; }
+
+          {
+            echo "## Private RC draft ready: \`$RC_TAG\` (isDraft: true)"
+            echo ""
+            echo "- **Visibility:** Private draft only (customers cannot see installers, tester details, or receipts)"
+            echo "- **Public Latest:** unchanged (\`$latest_after\`)"
+            echo "- **Estimator commit:** \`$commit\`"
+            echo ""
+            echo "### Automated 3-OS E2E verification (public-safe summary)"
             for summary in "$RUNNER_TEMP"/verified/prerelease-verified-*/e2e-summary.md; do
               cat "$summary"
-              echo ""
             done
-          } > "$RUNNER_TEMP/notes.md"
-          gh release create "$PRERELEASE_TAG" -R "$GITHUB_REPOSITORY" \
-            --prerelease --latest=false \
-            --title "Takeoff Pal $TARGET_VERSION Pre-release ($PRERELEASE_TAG)" \
-            --notes-file "$RUNNER_TEMP/notes.md" \
-            "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe \
-            "$RUNNER_TEMP"/again/TakeoffPal-Setup.exe.sha256 \
-            "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg \
-            "$RUNNER_TEMP"/again/TakeoffPal-Mac-arm64.dmg.sha256 \
-            "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage \
-            "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.AppImage.sha256 \
-            "$RUNNER_TEMP"/again/TakeoffPal-Linux-x86_64.tar.gz
-          latest_after="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
-          [ "$latest_before" = "$latest_after" ] || { echo "::error::Latest changed unexpectedly ($latest_before -> $latest_after)"; exit 1; }
-          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+          } >> "$GITHUB_STEP_SUMMARY"
