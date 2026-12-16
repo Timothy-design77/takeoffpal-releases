@@ -98,12 +98,16 @@ def close(s, child, number):
     stop(child, number)
 
 
-def page_started(number):
-    """The window's page ran: once the Beta Agreement is accepted it logs session.start, one per launch (3 and 4)."""
-    def starts():
-        return sum(f.read_text(errors='replace').count('"session.start"') for f in (DATA / 'logs').glob('estimator.log*'))
-    count = wait(lambda: starts() >= number - 2 and starts(), 30, 1)
-    check(f"launch {number}: the window's page started (session.start in the app log)", bool(count), f'{starts()} so far')
+def session_starts():
+    return sum(f.read_text(errors='replace').count('"session.start"') for f in (DATA / 'logs').glob('estimator.log*'))
+
+
+def page_started(number, previous_starts=0, minimum=1):
+    """The window's page ran: require a fresh session.start after relaunch and at least `minimum` total."""
+    needed = max(previous_starts + 1, minimum)
+    count = wait(lambda: session_starts() >= needed, 30, 1)
+    check(f"launch {number}: the window's page started (fresh session.start in the app log)", bool(count),
+          f'{session_starts()} total (needed >= {needed})')
 
 
 def new_job(s, plan):
@@ -154,7 +158,8 @@ def main():
     check('Create and save a job from a plan', bool(job) and Path(job).exists() and len(documents) == 1,
           f'{job}; {len(documents)} plan(s); generation {generation}')
     readers(s)
-    page_started(3)
+    page_started(3, previous_starts=0, minimum=1)
+    starts_before_relaunch = session_starts()
     close(s, child, 3)
     if not (job and Path(job).exists()):
         finish('Linux')
@@ -163,7 +168,7 @@ def main():
     after = job_state(s)
     check('Saved job and plan reopen after process restart', after == before, f'saved {before}, reopened {after}')
     remembered(s, proof)
-    page_started(4)
+    page_started(4, previous_starts=starts_before_relaunch, minimum=2)
     shot('reopened', 'the saved job reopened in the window, its plan drawn')
     close(s, child, 4)
 

@@ -33,16 +33,17 @@ concurrency: ship  # never while Ship checks or publishes a draft
 env:
   TAG: ${{ inputs.tag }}
   SETUP_SHA256: ${{ inputs.setup_sha256 }}
-  # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) that this file was reviewed with. It compiles in
-  # the step holding the eSigner secrets, so only this reviewed script may run there: a change in Estimator needs a
-  # reviewed change of this pin. Its includes come from the pinned NSIS zip.
-  ESTIMATOR_NSI_SHA256: 391a2bef52c6166140c83b8eee5c11bd6a8db1edc1931480dd2fdab0b1b75375
+  # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) reviewed on combo/v5.2.0
+  # (diff from 391a2bef: T-827 removed obsolete catalog findstr lines, T-709 added pinned WinVer.nsh
+  # Win10 1809+ check, T-694 added runtime SID-scoped single-instance mutex; zero new !system commands).
+  # It compiles in the step holding eSigner secrets, so a change in Estimator needs a reviewed pin update.
+  ESTIMATOR_NSI_SHA256: 0c9a22ea0b4c3e11ca181a88c6cd158c14735f06e8684ce98ae516e91aee068e
 
 jobs:
   source:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
+    environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees Ship's publish or signing keys
     permissions:
       contents: write  # only to read the draft release
     outputs:
@@ -58,19 +59,20 @@ jobs:
           echo "$SETUP_SHA256" | grep -qxE '[0-9a-f]{64}' || { echo "::error::setup_sha256 must be 64 lowercase hex digits"; exit 1; }
           digest="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | .assets[] | select(.name == "TakeoffPal-Setup.exe") | .digest')"
           [ "$digest" = "sha256:$SETUP_SHA256" ] || { echo "::error::The draft's Setup.exe is '$digest', not the approved $SETUP_SHA256"; exit 1; }
-      - name: Estimator.nsi and the version at the draft's commit, which must be on r/app-release
+      - name: Estimator.nsi and the version at the draft's commit, which must be on combo/v5.2.0
         id: estimator
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
         run: |
           set -eu
+          [ -n "${DEPLOY_KEY:-}" ] || { echo "::error::ESTIMATOR_DEPLOY_KEY is missing from environment 'build'"; exit 1; }
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone -q -c core.autocrlf=false --branch r/app-release git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git clone -q -c core.autocrlf=false --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
           cd "$RUNNER_TEMP/estimator"
           commit="$(git rev-parse --verify --quiet "${TAG#build-}^{commit}")" || { echo "::error::Estimator has no single commit ${TAG#build-}"; exit 1; }
-          git merge-base --is-ancestor "$commit" HEAD || { echo "::error::$commit is not on r/app-release"; exit 1; }
+          git merge-base --is-ancestor "$commit" HEAD || { echo "::error::$commit is not on combo/v5.2.0"; exit 1; }
           git show "$commit:ship/windows/Estimator.nsi" > "$RUNNER_TEMP/Estimator.nsi"
           echo "$ESTIMATOR_NSI_SHA256  $RUNNER_TEMP/Estimator.nsi" | sha256sum -c --quiet || {
             echo "::error::Estimator.nsi at $commit is not the reviewed one pinned here (ESTIMATOR_NSI_SHA256)"; exit 1; }

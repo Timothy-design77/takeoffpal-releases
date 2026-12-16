@@ -1,0 +1,177 @@
+name: Rollback
+# Verified rollback of public Latest to an older already-published, immutable vX.Y.Z release.
+# Pre-switch: fails closed on current Latest lookup, enforces strict semver target < current Latest
+# (never promotes a newer release), and downloads + verifies every target asset digest BEFORE touching Latest.
+# Post-switch: verifies restored Latest metadata, /releases/latest/download/ redirects to target_tag,
+# HTTP 200, and exact SHA-256 digests of every served file.
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: Existing older published production release to restore as Latest (v5.x.y)
+        required: true
+      reason:
+        description: Plain-English reason for rolling back Latest
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: ship  # never races with Ship
+
+env:
+  TARGET_TAG: ${{ inputs.target_tag }}
+  REASON: ${{ inputs.reason }}
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ship  # same approval boundary as Ship (requires Tim; admin bypass disabled)
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify target release is strictly older, published, complete, and byte-verified BEFORE switching Latest
+        id: verify
+        run: |
+          set -euo pipefail
+          echo "$TARGET_TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::target_tag must be vX.Y.Z, not: $TARGET_TAG"; exit 1; }
+          [ -n "$(printf '%s' "$REASON" | tr -d '[:space:]')" ] || { echo "::error::reason must not be blank"; exit 1; }
+
+          # Fail closed if current Latest cannot be read or is not a valid vX.Y.Z release.
+          current_latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          echo "$current_latest" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Current public Latest is missing or invalid: $current_latest"; exit 1; }
+          [ "$current_latest" != "$TARGET_TAG" ] || { echo "::error::$TARGET_TAG is already Latest"; exit 1; }
+
+          # Rollback may ONLY move to a strictly older release (never promote a newer tag outside Ship).
+          python3 -I - "$TARGET_TAG" "$current_latest" <<'EOF'
+          import sys
+          def parse(tag):
+              return tuple(int(p) for p in tag.removeprefix('v').split('.'))
+          target, current = sys.argv[1], sys.argv[2]
+          if not (parse(target) < parse(current)):
+              print(f'::error::Rollback target {target} must be strictly older than current Latest {current}')
+              sys.exit(1)
+          EOF
+
+          meta="$(gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets)"
+          mkdir -p "$RUNNER_TEMP/rollback/pre" "$RUNNER_TEMP/rollback/sidecars"
+          printf '%s\n' "$meta" > "$RUNNER_TEMP/rollback/target-meta.json"
+          is_draft="$(printf '%s' "$meta" | jq -r '.isDraft')"
+          is_pre="$(printf '%s' "$meta" | jq -r '.isPrerelease')"
+          [ "$is_draft" = false ] && [ "$is_pre" = false ] || { echo "::error::$TARGET_TAG must be a published production release (draft=$is_draft prerelease=$is_pre)"; exit 1; }
+          assets="$(printf '%s' "$meta" | jq -r '[.assets[].name] | sort | join(" ")')"
+          required=(
+            TakeoffPal-Linux-x86_64.AppImage
+            TakeoffPal-Linux-x86_64.AppImage.sha256
+            TakeoffPal-Linux-x86_64.tar.gz
+            TakeoffPal-Mac-arm64.dmg
+            TakeoffPal-Mac-arm64.dmg.sha256
+            TakeoffPal-Setup.exe
+            TakeoffPal-Setup.exe.sha256
+          )
+          for name in "${required[@]}"; do
+            printf ' %s ' "$assets" | grep -Fq " $name " || { echo "::error::$TARGET_TAG is missing required asset $name"; exit 1; }
+          done
+          gh release download "$TARGET_TAG" -R "$GITHUB_REPOSITORY" \
+            -p TakeoffPal-Setup.exe.sha256 \
+            -p TakeoffPal-Mac-arm64.dmg.sha256 \
+            -p TakeoffPal-Linux-x86_64.AppImage.sha256 \
+            -D "$RUNNER_TEMP/rollback/sidecars"
+
+          # Pre-switch verification: download EVERY target asset by tag and verify SHA-256 BEFORE changing Latest.
+          to_check=(TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.tar.gz)
+          if jq -e '.assets[] | select(.name == "latest.json")' "$RUNNER_TEMP/rollback/target-meta.json" >/dev/null; then
+            jq -e '.assets[] | select(.name == "latest.json.sig")' "$RUNNER_TEMP/rollback/target-meta.json" >/dev/null || {
+              echo "::error::$TARGET_TAG has latest.json without latest.json.sig"; exit 1
+            }
+            to_check+=(latest.json latest.json.sig)
+          fi
+          for asset in "${to_check[@]}"; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TARGET_TAG/$asset"
+            code="$(curl -fsSL -w '%{http_code}' -o "$RUNNER_TEMP/rollback/pre/$asset" "$url")"
+            [ "$code" = 200 ] || { echo "::error::Pre-switch check failed: $url answered HTTP $code (Latest unchanged)"; exit 1; }
+          done
+          python3 -I - "$RUNNER_TEMP/rollback/target-meta.json" "$RUNNER_TEMP/rollback/sidecars" "$RUNNER_TEMP/rollback/pre" "${to_check[@]}" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          meta = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          sidecars, pre = Path(sys.argv[2]), Path(sys.argv[3])
+          digests = {a['name']: (a.get('digest') or '').lower() for a in meta.get('assets', [])}
+          for name in sys.argv[4:]:
+              got = hashlib.sha256((pre / name).read_bytes()).hexdigest()
+              api_digest = digests.get(name, '')
+              assert api_digest == f'sha256:{got}', f'Pre-switch {name} SHA-256 {got} != release metadata {api_digest!r} (Latest unchanged)'
+              sidecar = sidecars / f'{name}.sha256'
+              if sidecar.is_file():
+                  want = sidecar.read_text(encoding='utf-8').split()[0].lower()
+                  assert got == want, f'Pre-switch {name} SHA-256 {got} != {sidecar.name} {want} (Latest unchanged)'
+          EOF
+          echo "previous_latest=$current_latest" >> "$GITHUB_OUTPUT"
+
+      - name: Switch Latest to target_tag and verify restored version, redirects, and digests
+        env:
+          PREVIOUS_LATEST: ${{ steps.verify.outputs.previous_latest }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --latest
+          now_meta="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease)"
+          now_latest="$(printf '%s' "$now_meta" | jq -r '.tagName')"
+          now_draft="$(printf '%s' "$now_meta" | jq -r '.isDraft')"
+          now_pre="$(printf '%s' "$now_meta" | jq -r '.isPrerelease')"
+          [ "$now_latest" = "$TARGET_TAG" ] && [ "$now_draft" = false ] && [ "$now_pre" = false ] || {
+            echo "::error::Restored Latest mismatch (tag=$now_latest draft=$now_draft prerelease=$now_pre, expected $TARGET_TAG)"; exit 1
+          }
+
+          mkdir -p "$RUNNER_TEMP/rollback/restored"
+          to_check=(TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.tar.gz)
+          if jq -e '.assets[] | select(.name == "latest.json")' "$RUNNER_TEMP/rollback/target-meta.json" >/dev/null; then
+            to_check+=(latest.json latest.json.sig)
+          fi
+
+          for asset in "${to_check[@]}"; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$asset"
+            location="$(curl -sSI "$url" | awk 'BEGIN{IGNORECASE=1} /^location:/ {sub(/\r$/, "", $2); print $2; exit}')"
+            expected_path="/$GITHUB_REPOSITORY/releases/download/$TARGET_TAG/$asset"
+            if [[ "$location" != *"$expected_path" ]]; then
+              echo "::error::$url redirected to '$location', expected suffix '$expected_path'"; exit 1
+            fi
+            code="$(curl -fsSL -w '%{http_code}' -o "$RUNNER_TEMP/rollback/restored/$asset" "$url")"
+            [ "$code" = 200 ] || { echo "::error::$url answered HTTP $code"; exit 1; }
+          done
+
+          python3 -I - "$RUNNER_TEMP/rollback/target-meta.json" "$RUNNER_TEMP/rollback/sidecars" "$RUNNER_TEMP/rollback/restored" "${to_check[@]}" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          meta = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          sidecars, restored = Path(sys.argv[2]), Path(sys.argv[3])
+          names = sys.argv[4:]
+          digests = {a['name']: (a.get('digest') or '').lower() for a in meta.get('assets', [])}
+          rows = []
+          for name in names:
+              got = hashlib.sha256((restored / name).read_bytes()).hexdigest()
+              api_digest = digests.get(name, '')
+              assert api_digest == f'sha256:{got}', f'Restored {name} SHA-256 {got} != release metadata {api_digest!r}'
+              sidecar = sidecars / f'{name}.sha256'
+              if sidecar.is_file():
+                  want = sidecar.read_text(encoding='utf-8').split()[0].lower()
+                  assert got == want, f'Restored {name} SHA-256 {got} != {sidecar.name} {want}'
+              rows.append(f'| `{name}` | `{got}` |')
+          (restored / 'verified-table.md').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+          EOF
+
+          {
+            echo "## Rollback complete: Latest restored to \`$TARGET_TAG\`"
+            echo ""
+            echo "- **Rolled back from:** \`${PREVIOUS_LATEST:-unknown}\`"
+            echo "- **Restored Latest:** \`$TARGET_TAG\` (pre-switch and post-switch verified published production release)"
+            echo "- **Reason:** $REASON"
+            echo ""
+            echo "### Verified restored downloads (\`/releases/latest/download/...\`) and SHA-256 digests"
+            echo ""
+            echo "| File | Verified SHA-256 |"
+            echo "|---|---|"
+            cat "$RUNNER_TEMP/rollback/restored/verified-table.md"
+          } >> "$GITHUB_STEP_SUMMARY"
