@@ -1,0 +1,107 @@
+{
+  "installer_sha256": "0e43dd39f32a3f4705783cf1be3a06f32a293a8a000f78bc7871d5b3fef3fdf2",
+  "source_commit": "650389be291b2e615385ec7661bbf7b783e72413",
+  "fresh_install": true,
+  "used_workarounds": false,
+  "result": "pass",
+  "machine": "Windows 11 Enterprise Evaluation VM (QEMU/KVM) on the MSI Raider, restored pristine snapshot tp-pristine-win11-2026-12-13, user tp522",
+  "tester": "Codex screen-work session for Tim Dunkin",
+  "date": "2026-12-13",
+  "steps": {
+    "offline-isrg": {
+      "result": "pass",
+      "screenshot": "windows-offline-isrg.png",
+      "note": "After restoring the disk, firmware and TPM, I booted without a network adapter. Before opening a browser, I verified Secure Boot was on and found zero ISRG certificates in LocalMachine Root, CurrentUser Root and LocalMachine AuthRoot. See windows-offline-isrg.txt. I shut down and booted the same guest online."
+    },
+    "edge-notice": {
+      "result": "pass",
+      "screenshot": "windows-edge-notice.png",
+      "note": "Edge flagged the download as uncommon. I accidentally discarded the first copy before running it. I downloaded it again from the same draft link and chose Keep and Keep anyway per the install guide."
+    },
+    "download": {
+      "result": "pass",
+      "screenshot": "windows-download.png",
+      "note": "Edge downloaded TakeoffPal-Setup.exe from GitHub draft 479032251, asset 875417478, via a temporary asset link on D:/Download.html. I did not visit takeoffpal.com in Edge."
+    },
+    "hash": {
+      "result": "pass",
+      "screenshot": "windows-hash.png",
+      "note": "Get-FileHash on the completed browser download matched the draft checksum. ZoneId was 3. The installer’s embedded build manifest identified the source and frontend commits recorded here."
+    },
+    "properties": {
+      "result": "pass",
+      "screenshot": "windows-properties.png",
+      "note": "Explorer showed the downloaded file’s Internet origin. I left Unblock unchecked."
+    },
+    "install": {
+      "result": "pass",
+      "screenshot": "windows-installed.png",
+      "note": "I launched Setup in Explorer, completed installation and clicked Finish with Open Takeoff Pal selected."
+    },
+    "open": {
+      "result": "pass",
+      "screenshot": "windows-open.png",
+      "note": "I accepted the app’s terms and required usage reporting by checking the agreement and clicking Agree and start."
+    },
+    "license": {
+      "result": "pass",
+      "screenshot": "windows-license.png",
+      "note": "The first launch displayed the license field."
+    },
+    "before-unlock": {
+      "result": "pass",
+      "screenshot": "windows-before-unlock.png",
+      "note": "After installation, with networking enabled and Secure Boot on, all three certificate stores still had zero ISRG certificates immediately before license entry."
+    },
+    "sign_in": {
+      "result": "pass",
+      "screenshot": "windows-sign_in.png",
+      "note": "I entered the test license only in the masked app field. The first Unlock succeeded. New job showed Electrical, Plumbing and HVAC with diagnostics on. I selected Electrical."
+    },
+    "picker": {
+      "result": "pass",
+      "screenshot": "windows-picker.png",
+      "note": "I chose the NPS electrical PDF from the D: disc in the native file picker. The app had launched from the installation on C:."
+    },
+    "plan_upload": {
+      "result": "pass",
+      "screenshot": "windows-plan_upload.png",
+      "note": "All four sheets loaded and E1 appeared on the canvas."
+    },
+    "electrical": {
+      "result": "pass",
+      "screenshot": "windows-electrical.png",
+      "note": "I placed a white 1-gang duplex receptacle plate on the E4 power plan and copied it. The total was $6.15."
+    },
+    "paste-menu": {
+      "result": "pass",
+      "screenshot": "windows-paste-menu.png",
+      "note": "I right-clicked another location on E4 and selected Paste 1 here."
+    },
+    "paste_right_click": {
+      "result": "pass",
+      "screenshot": "windows-paste_right_click.png",
+      "note": "Details showed 2 of 2 plates. The total rose to $12.30."
+    },
+    "save": {
+      "result": "pass",
+      "screenshot": "windows-save.png",
+      "note": "I named the job NPS-Win-522, saved it and selected Quit."
+    },
+    "quit": {
+      "result": "pass",
+      "screenshot": "windows-quit.png",
+      "note": "The app process count was zero after Quit."
+    },
+    "recent": {
+      "result": "pass",
+      "screenshot": "windows-recent.png",
+      "note": "I relaunched Takeoff Pal from its desktop shortcut and opened NPS-Win-522 from Recent."
+    },
+    "save_reopen": {
+      "result": "pass",
+      "screenshot": "windows-save_reopen.png",
+      "note": "E4 reopened with both marks and the same $12.30 total."
+    }
+  }
+}

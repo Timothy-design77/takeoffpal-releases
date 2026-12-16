@@ -1,0 +1,82 @@
+{
+  "installer_sha256": "eb76d7f71b40c84f681196b112d2ae7f6011adf79f19588b9cfc199728bf02bf",
+  "source_commit": "650389be291b2e615385ec7661bbf7b783e72413",
+  "fresh_install": true,
+  "used_workarounds": false,
+  "result": "pass",
+  "machine": "MSI Raider (Omarchy Linux), fresh local user tp523",
+  "tester": "Codex screen-work session for Tim Dunkin",
+  "date": "2026-12-13",
+  "steps": {
+    "download": {
+      "result": "pass",
+      "screenshot": "linux-download.png",
+      "note": "Chrome opened the temporary GitHub asset link from a local Download.html page. Draft 479032251, asset 875393766. The completed 446,605,816-byte AppImage matched both the draft checksum and the gated build byte for byte."
+    },
+    "properties": {
+      "result": "pass",
+      "screenshot": "linux-properties.png",
+      "note": "File Properties showed the AppImage in /home/tp523/Downloads."
+    },
+    "install": {
+      "result": "pass",
+      "screenshot": "linux-install.png",
+      "note": "In File Properties I allowed execution for the owner, then double-clicked the AppImage and chose Execute as described by the Linux guide at https://takeoffpal-beta.vercel.app/download."
+    },
+    "open": {
+      "result": "pass",
+      "screenshot": "linux-open.png",
+      "note": "I checked the agreement and clicked Agree and start, including the required usage reporting."
+    },
+    "license": {
+      "result": "pass",
+      "screenshot": "linux-license.png",
+      "note": "The first launch prompted for a license. I entered the test license only in the masked field and clicked Unlock."
+    },
+    "sign_in": {
+      "result": "pass",
+      "screenshot": "linux-sign_in.png",
+      "note": "New job opened with diagnostics on. The trade picker showed Electrical, Plumbing and HVAC. I selected Electrical."
+    },
+    "picker": {
+      "result": "pass",
+      "screenshot": "linux-picker.png",
+      "note": "The native picker opened in Downloads. I selected the four-sheet NPS PDF from Documents/NPS."
+    },
+    "plan_upload": {
+      "result": "pass",
+      "screenshot": "linux-plan_upload.png",
+      "note": "All four sheets loaded. E1 appeared on the canvas."
+    },
+    "electrical": {
+      "result": "pass",
+      "screenshot": "linux-electrical.png",
+      "note": "I placed one white 1-gang duplex receptacle plate on the E4 power plan and copied the mark. The total was $6.15."
+    },
+    "paste-menu": {
+      "result": "pass",
+      "screenshot": "linux-paste-menu.png",
+      "note": "I right-clicked another position on E4 and chose Paste 1 here."
+    },
+    "paste_right_click": {
+      "result": "pass",
+      "screenshot": "linux-paste_right_click.png",
+      "note": "Details showed 2 of 2 plates and a $12.30 total."
+    },
+    "save": {
+      "result": "pass",
+      "screenshot": "linux-save.png",
+      "note": "I renamed the job NPS-Linux-523, clicked Save and chose Quit. I verified the app process exited."
+    },
+    "recent": {
+      "result": "pass",
+      "screenshot": "linux-recent.png",
+      "note": "I double-clicked the downloaded AppImage again, chose Execute and opened NPS-Linux-523 from Recent."
+    },
+    "save_reopen": {
+      "result": "pass",
+      "screenshot": "linux-save_reopen.png",
+      "note": "Both E4 marks and the $12.30 total persisted after relaunch."
+    }
+  }
+}

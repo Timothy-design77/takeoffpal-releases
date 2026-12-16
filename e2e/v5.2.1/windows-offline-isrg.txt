@@ -1,0 +1,6 @@
+User=tp522  Zone=Central Standard Time
+Physical NICs=0  SecureBoot=1
+Cert:\LocalMachine\Root  Total=14  ISRG=0
+Cert:\CurrentUser\Root  Total=14  ISRG=0
+Cert:\LocalMachine\AuthRoot  Total=2  ISRG=0
+UTC=2026-12-13T16:45:02.152Z
