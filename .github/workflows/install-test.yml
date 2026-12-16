@@ -16,6 +16,19 @@ on:
         type: choice
         options: [open, locked]
         default: open
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: false
+        default: ''
+      expect:
+        type: string
+        required: false
+        default: open
+    secrets:
+      TAKEOFFPAL_BETA_KEY:
+        required: true
 
 permissions:
   contents: write  # Only to read a draft release when a tag is given.
@@ -127,6 +140,7 @@ jobs:
             started "$RUNNER_TEMP/opened.json"; pkill -f "$app" || true
             echo "$found" > "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
           Windows)
+            # shellcheck disable=SC2016 # PowerShell variables inside bash single quotes are intentional
             pwsh -NoProfile -Command '
               $ErrorActionPreference = "Stop"
               $links = @((Join-Path ([Environment]::GetFolderPath("Programs")) "Takeoff Pal.lnk"), (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Takeoff Pal.lnk"))

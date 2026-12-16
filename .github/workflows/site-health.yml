@@ -13,8 +13,8 @@ on:
   schedule:
     - cron: '*/15 * * * *'  # every 15 minutes (UTC)
   workflow_dispatch:
-  workflow_run:  # a Ship run just changed (or tried to change) the Latest every download link points at
-    workflows: [Ship]
+  workflow_run:  # a Ship or Rollback run just changed (or tried to change) the Latest every download link points at
+    workflows: [Ship, Rollback]
     types: [completed]
   page_build:  # this repo's download page just deployed
 

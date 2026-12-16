@@ -72,14 +72,28 @@ class BrowserWatch(threading.Thread):
 
 
 def plan_pdf(path):
-    """A one-page made-up plan (a title block and four room walls), for Choose plans."""
-    content = ('0.5 w 36 36 1152 720 re S 200 200 m 900 200 l 900 600 l 200 600 l h S '
-               'BT /F1 24 Tf 60 60 Td (T-709 PROOF PLAN - made-up data) Tj ET')
-    objects = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-               '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1224 792] /Resources << /Font << /F1 5 0 R >> >> '
-               '/Contents 4 0 R >>',
-               f'<< /Length {len(content)} >>\nstream\n{content}\nendstream',
-               '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+    """A 3-page mixed-trade plan (A1.1, E1.1, M1.1) so hosted preflight checks multi-trade PDF import."""
+    pages = [
+        ('0.5 w 36 36 1152 720 re S 120 140 960 500 re S '
+         'BT /F1 22 Tf 60 720 Td (A1.1 ARCHITECTURAL FLOOR PLAN - made-up data) Tj ET'),
+        ('0.5 w 36 36 1152 720 re S 200 200 m 900 200 l 900 600 l 200 600 l h S '
+         'BT /F1 22 Tf 60 720 Td (E1.1 ELECTRICAL POWER PLAN - made-up data) Tj ET'),
+        ('0.5 w 36 36 1152 720 re S 180 180 840 440 re S '
+         'BT /F1 22 Tf 60 720 Td (M1.1 MECHANICAL PLAN - made-up data) Tj ET'),
+    ]
+    page_ids = [4 + i * 2 for i in range(len(pages))]
+    objects = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        f'<< /Type /Pages /Kids [{" ".join(f"{pid} 0 R" for pid in page_ids)}] /Count {len(pages)} >>',
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ]
+    for i, content in enumerate(pages):
+        cid = 5 + i * 2
+        objects.append(
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1224 792] '
+            f'/Resources << /Font << /F1 3 0 R >> >> /Contents {cid} 0 R >>'
+        )
+        objects.append(f'<< /Length {len(content)} >>\nstream\n{content}\nendstream')
     body, offsets = '%PDF-1.4\n', []
     for index, item in enumerate(objects):
         offsets.append(len(body))

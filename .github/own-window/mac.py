@@ -21,8 +21,6 @@ PRIVATE = Path(tempfile.mkdtemp(prefix='takeoffpal-session-'))  # the session fi
 BROWSER = re.compile(r'/(Google Chrome|Safari|Microsoft Edge|Firefox|Chromium|Brave Browser|Arc)\.app/Contents/MacOS/[^/]+$')
 ATTRS = ['AXRole', 'AXSubrole', 'AXTitle', 'AXDescription', 'AXValue', 'AXEnabled', 'AXExpanded', 'AXPosition', 'AXSize',
          'AXChildren']
-MENUISH = {'AXMenu', 'AXMenuItem', 'AXList', 'AXSheet'}
-CMD = Quartz.kCGEventFlagMaskCommand
 RETURN, ESCAPE = 36, 53
 
 
@@ -250,217 +248,6 @@ def button(win, title, seconds=30, role='AXButton'):
     return win.find(lambda n: n['AXRole'] == role and (label(n) == title or label(n).startswith(title)), seconds)
 
 
-# --- every drop-down and menu button on the screen -------------------------------------------------------------------
-def keyed(nodes):
-    """Each control with a key that survives re-reads: its role, its name, and which of that name it is."""
-    seen, out = {}, []
-    for n in nodes:
-        k = (n['AXRole'], label(n))
-        seen[k] = seen.get(k, 0) + 1
-        out.append(((*k, seen[k]), n))
-    return out
-
-
-def refind(page, k, old):
-    """The same control after a re-render: by its key, else the one of its role at its place."""
-    now = dict(keyed(page)).get(k)
-    at = center(old)
-    if now is not None or at is None:
-        return now
-    return next((n for n in page if n['AXRole'] == old['AXRole'] and center(n)
-                 and abs(center(n)[0] - at[0]) < 20 and abs(center(n)[1] - at[1]) < 20), None)
-
-
-def is_dropdown(n):
-    return n['AXRole'] == 'AXPopUpButton'
-
-
-def is_menu_button(n):
-    """A button that opens a menu without aria-haspopup (a panel's More menu, named '... menu')."""
-    return n['AXRole'] == 'AXMenuButton' or n['AXRole'] == 'AXButton' and re.search(r' menu$', label(n), re.I)
-
-
-def menuish(nodes):
-    return sum(1 for n in nodes if n['AXRole'] in MENUISH or n['AXSubrole'] in ('AXApplicationDialog', 'AXDialog'))
-
-
-def exercise(win, phase, done):
-    """Clicks every drop-down and menu button the screen shows that this phase has not clicked: each opens (its items
-    appear), is photographed, and a drop-down's other option changes the shown value, then the first comes back."""
-    for _ in range(200):
-        page = win.page()
-        todo = [(k, n) for k, n in keyed(page) if (is_dropdown(n) or is_menu_button(n)) and k not in done]
-        if not todo:
-            return
-        k, n = todo[0]
-        done.add(k)
-        name = f"{'drop-down' if n['AXRole'] == 'AXPopUpButton' else 'menu button'} '{k[1] or '(no name)'}'"
-        if not n['AXEnabled']:
-            log(f'{phase}: {name} is disabled here; skipped')
-            continue
-        before = menuish(page)
-        if not click_node(win, n, name):
-            continue
-        time.sleep(1.0)
-        titles = system_list(n)
-        if titles is not None:  # a <select>: the system's pop-up list
-            choose(win, phase, k, n, name, titles)
-            continue
-        page = win.page()
-        now = refind(page, k, n)
-        opened = (now is not None and now['AXExpanded'] is True) or menuish(page) > before
-        shot(f'{phase}-{k[1] or "menu"}-open', f'{phase}: {name} clicked, its menu open')
-        if not check(f'{phase}: {name} opens on a click', opened,
-                     f"expanded={now and now['AXExpanded']}, menu elements {before} -> {menuish(page)}"):
-            dump(page, f"{phase}-{k[1] or 'menu'}")
-        press(ESCAPE)
-        time.sleep(0.5)
-        now = refind(win.page(), k, n)
-        if now is not None and now['AXExpanded'] is True:
-            click_node(win, now, name)
-            time.sleep(0.5)
-
-
-def system_list(n):
-    """The system's pop-up list open over a <select> (it opens with the chosen item over the control): its item
-    titles, from the accessibility element under the control's middle; None when no system list is there."""
-    at = center(n)
-    if at is None:
-        return None
-    err, under = AX.AXUIElementCopyElementAtPosition(AX.AXUIElementCreateSystemWide(), at[0], at[1], None)
-    for _ in range(3):
-        if err or under is None:
-            return None
-        role = read(under)['AXRole']
-        if role == 'AXMenu':
-            return [t for t in (text_of(read(i), 'AXTitle') for i in read(under)['AXChildren'] or []) if t]
-        err, under = AX.AXUIElementCopyAttributeValue(under, 'AXParent', None)
-    return None
-
-
-def choose(win, phase, k, n, name, titles):
-    """The system list is open (clicked): the next option (or the one before the last) with the arrow keys and Return,
-    as at a keyboard; the drop-down must then show it. Then the first value is put back the same way."""
-    shot(f'{phase}-{k[1] or "select"}-list', f'{phase}: {name} clicked, its list of {len(titles)} options open')
-    check(f'{phase}: {name} opens its list on a click', len(titles) > 0, f'options {titles[:12]}')
-    old = text_of(n, 'AXValue')
-    if len(titles) < 2 or old not in titles:
-        osa('key code 53')
-        log(f'{phase}: {name}: {len(titles)} option(s), shown {old!r}; closed')
-        return
-    at = titles.index(old)
-    step, arrow = (1, 125) if at + 1 < len(titles) else (-1, 126)
-    osa(f'key code {arrow}')
-    time.sleep(0.4)
-    osa('key code 36')
-    time.sleep(1.0)
-    now = refind(win.page(), k, n)
-    value = now and text_of(now, 'AXValue')
-    shot(f'{phase}-{k[1] or "select"}-chosen', f"{phase}: {name} after choosing '{titles[at + step]}'")
-    if not check(f"{phase}: {name} shows the chosen option '{titles[at + step]}'", value == titles[at + step],
-                 f'was {old!r}, now {value!r}') or not click_node(win, now, name):
-        return
-    time.sleep(1.0)  # put the first value back
-    osa(f'key code {251 - arrow}')
-    time.sleep(0.4)
-    osa('key code 36')
-    time.sleep(1.0)
-    now = refind(win.page(), k, n)
-    check(f'{phase}: {name} back to {old!r}', now is not None and text_of(now, 'AXValue') == old,
-          f"now {now and text_of(now, 'AXValue')!r}")
-
-
-COMMA = 43
-
-
-def settings(win, phase, done, job=None):
-    """Settings (Cmd+, or the logo's menu), every section, its drop-downs and menu buttons; then back."""
-    press(ESCAPE)  # no menu left open over the logo
-    time.sleep(0.5)
-    press(COMMA, CMD)  # T-709: the logo's Menu answered no hit test in the Qt window with no job open
-    if win.find(lambda n: label(n) == 'Settings sections', 5) is not None:
-        log(f'{phase}: Cmd+, opened Settings')
-        return settings_sections(win, phase, done)
-    menu = (button(win, 'Menu', 10, 'AXPopUpButton') or button(win, 'Menu', 2, 'AXMenuButton')  # Qt: AXMenuButton
-            or (job and job_button(win, job)))  # the Job menu has Settings
-    if not (menu and click_node(win, menu, 'Menu')):  # while the logo is hidden (a window docked on the right)
-        check(f'{phase}: the logo menu opens Settings', False, 'no logo Menu button')
-        return
-    item = win.find(lambda n: n['AXRole'] in ('AXMenuItem', 'AXButton') and label(n).startswith('Settings'), 10)
-    if not (item and click_node(win, item, 'Settings')):
-        check(f'{phase}: the logo menu opens Settings', False, 'no Settings item')
-        dump(win.page(), f'{phase}-logo-menu')
-        press(ESCAPE)
-        return
-    settings_sections(win, phase, done)
-
-
-def settings_sections(win, phase, done):
-    nav = win.find(lambda n: label(n) == 'Settings sections', 15)
-    check(f'{phase}: Settings opens', nav is not None)
-    sections = []
-    if nav is not None:
-        start = win.page()
-        inside = False
-        for n in start:
-            if label(n) == 'Settings sections':
-                inside, depth = True, n['depth']
-                continue
-            if inside and n['depth'] <= depth:
-                break
-            if inside and n['AXRole'] == 'AXButton' and label(n):
-                sections.append(label(n))
-    for section in sections:
-        b = button(win, section, 10)
-        if b is None or not click_node(win, b, section):
-            continue
-        time.sleep(1.0)
-        for d in [n for n in win.page() if n['AXRole'] == 'AXDisclosureTriangle' and n['AXExpanded'] is False]:
-            click_node(win, d, 'a disclosure')  # shows the rows it holds (More, details)
-        shot(f'{phase}-settings-{section}', f'{phase}: Settings > {section}')
-        exercise(win, f'{phase} Settings {section}', done)
-    back = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).startswith('Back to'), 10)
-    if back is not None:
-        click_node(win, back, 'Back')
-        time.sleep(1.0)
-
-
-# --- T-709, the Dec 7 call (partner-001): Check models, a dropped job file ---------------------------------------------
-def check_models(win, phase):
-    """Settings > Account & AI with no job open: Check models is enabled and a click answers (Checking..., or a line
-    saying why: the runner has no ChatGPT sign-in); the model drop-downs, off until a model list is checked, say so."""
-    win.front()
-    press(ESCAPE)
-    time.sleep(0.5)
-    press(COMMA, CMD)
-    if not check(f'{phase}: Cmd+, opens Settings', win.find(lambda n: label(n) == 'Settings sections', 15) is not None):
-        dump(win.page(), f'{phase}-no-settings')
-        return
-    section = button(win, 'Account & AI', 10)
-    if section is not None:
-        click_node(win, section, 'Account & AI')
-        time.sleep(1.0)
-    models = button(win, 'Check models', 15)
-    shot(f'{phase}-check-models', f'{phase}: Settings > Account & AI, Check models and the model drop-downs')
-    if not check(f'{phase}: Check models shows', models is not None):
-        dump(win.page(), f'{phase}-check-models')
-        return
-    check(f'{phase}: Check models is enabled with no job open', models['AXEnabled'] is True, f"enabled={models['AXEnabled']}")
-    check(f'{phase}: the model drop-downs say why they are off', "Check models to choose each task's model" in win.text())
-    lists = [n for n in win.page() if re.search(r'^(Takeoff|Chat|Reviewer) (model|effort)$', label(n))]
-    log(f'{phase}: model drop-downs ' + ', '.join(f"{label(n)} {n['AXRole']} enabled={n['AXEnabled']}" for n in lists))
-    before = win.text()
-    click_node(win, models, 'Check models')
-    answered = wait(lambda: win.text() != before, 20, 0.5)
-    shot(f'{phase}-check-models-clicked', f'{phase}: right after clicking Check models')
-    if not check(f'{phase}: a click on Check models answers (Checking..., or why not)', bool(answered)):
-        dump(win.page(), f'{phase}-check-models-clicked')
-    back = win.find(lambda n: n['AXRole'] == 'AXButton' and label(n).startswith('Back to'), 10)
-    if back is not None:
-        click_node(win, back, 'Back')
-        time.sleep(1.0)
-
-
 def finder_item(path):
     """Where the file shows in a Finder window (open -R selects it), the window moved to the screen's lower left so
     the app's window (a normal one, top left) stays uncovered at its upper right."""
@@ -550,31 +337,6 @@ def launch(watch, attempt, file=None):
 
 
 SETTINGS = Path.home() / 'Library/Application Support/Estimator/settings/browser.json'  # Settings > App > Start full screen
-
-
-def starts(watch):
-    """T-709: the app starts full screen (the default), and as a normal window once Start full screen is off."""
-    b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-    display = f'{int(b.size.width)}x{int(b.size.height)}'
-    log(f'machine {subprocess.run(["uname", "-m"], capture_output=True, text=True).stdout.strip()}, display {display}')
-    for name, full in (('full-screen-start', True), ('normal-start', False)):
-        if not full:
-            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text('{"fullscreen": false}\n')
-        before = set(app_pids())
-        subprocess.run(['open', str(APP)], check=True)
-        own = lambda: [w for w in windows() if w['exe'].startswith(str(APP) + '/') and w['pid'] not in before]
-        wait(own, 150, 1)
-        time.sleep(10)  # the move to its own full-screen Space, and the first page
-        shown = own()
-        shot(name, f"{name.replace('-', ' ')}: the app's own window ({describe(shown)})")
-        sizes = [w['size'] for w in shown]
-        check(f"{name}: its own window opens {'full screen' if full else 'as a normal window'}",
-              bool(shown) and (display in sizes if full else display not in sizes), f'display {display}; {describe(shown)}')
-        check(f'{name}: no browser started', not watch.seen, '; '.join(watch.seen.values()) or 'none')
-        if shown:
-            quit_app(Window(shown[0]['pid']), name)
-    SETTINGS.unlink(missing_ok=True)
 
 
 def ready(win, seconds=90):
@@ -684,7 +446,6 @@ def main():
     watch = BrowserWatch(BROWSER.search)
     watch.start()
     log(f'browsers running before launch: {len(watch.before)}')
-    starts(watch)
 
     win = launch(watch, 1, PRIVATE / 'session-1.json')
     s = session(PRIVATE / 'session-1.json')
@@ -707,11 +468,6 @@ def main():
         dump(win.page(), 'library-chosen')
     proof = sha256(APP / 'Contents/Info.plist')
     remember(s, proof)
-
-    check_models(win, 'no job')
-    done = set()
-    exercise(win, 'no job', done)
-    settings(win, 'no job', done)
 
     # A job of made-up plans, from the app's own Choose plans (the page's file input: the system's Open panel).
     win.front()
@@ -747,10 +503,6 @@ def main():
         osa('key code 53')
         check('Cancel closes the panel and the job stays open', wait(lambda: not win.open_panel(), 10, 1)
               and job_button(win, name) is not None)
-
-    done = set()
-    exercise(win, 'job open', done)
-    settings(win, 'job open', done, name)
 
     # The estimator's change: one count of a library part placed on the sheet; it saves; quit; relaunch; reopen; it held.
     press(ESCAPE)

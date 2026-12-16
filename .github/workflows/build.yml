@@ -28,7 +28,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
+    environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees Ship's publish or signing keys
     outputs:
       version: ${{ steps.estimator.outputs.version }}
     steps: &steps  # the Windows job runs these same steps
@@ -41,7 +41,7 @@ jobs:
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
-            git clone -q -c core.autocrlf=false --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+            git clone -q -c core.autocrlf=false --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
           git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$COMMIT" HEAD
           git -C "$RUNNER_TEMP/estimator" checkout -q "$COMMIT"
@@ -95,7 +95,7 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 90
-    environment: ship  # only for ESTIMATOR_DEPLOY_KEY (read)
+    environment: build  # read-only ESTIMATOR_DEPLOY_KEY only; never sees Ship's publish or signing keys
     steps: *steps
 
   draft:
@@ -158,3 +158,16 @@ jobs:
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+  preflight:
+    # Automatic 3-OS hosted preflight (Windows, Linux, macOS) on the exact draft right after packaging.
+    # Catches broken installs before human testers or clean VM E2E touch it; never writes e2e/ records or publishes.
+    needs: [draft, mac]
+    permissions:
+      contents: write  # Only to download the draft release inside install-test.yml.
+    uses: ./.github/workflows/install-test.yml
+    with:
+      tag: ${{ needs.draft.outputs.tag }}
+      expect: open
+    secrets:
+      TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}

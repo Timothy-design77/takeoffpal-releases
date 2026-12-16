@@ -1,0 +1,74 @@
+name: Rollback
+# Fast rollback of public Latest to an already-published, immutable vX.Y.Z release (< 30 seconds).
+# Moves GitHub's Latest badge back to a verified prior release without modifying immutable assets or tags.
+# Immediately switches new downloads (/releases/latest/download/...) AND halts any remaining staged
+# auto-update cohort (since releases/latest/download/latest.json now serves the prior release's lower sequence).
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: Existing published production release to restore as Latest (v5.x.y)
+        required: true
+      reason:
+        description: Plain-English reason for rolling back Latest
+        required: true
+
+permissions:
+  contents: read
+
+concurrency: ship  # never races with Ship
+
+env:
+  TARGET_TAG: ${{ inputs.target_tag }}
+  REASON: ${{ inputs.reason }}
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ship  # same approval boundary as Ship
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify target release is published, complete, and not already Latest
+        id: verify
+        run: |
+          set -euo pipefail
+          echo "$TARGET_TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::target_tag must be vX.Y.Z, not: $TARGET_TAG"; exit 1; }
+          [ -n "$(printf '%s' "$REASON" | tr -d '[:space:]')" ] || { echo "::error::reason must not be blank"; exit 1; }
+          current_latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          [ "$current_latest" != "$TARGET_TAG" ] || { echo "::error::$TARGET_TAG is already Latest"; exit 1; }
+          meta="$(gh release view "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets)"
+          is_draft="$(printf '%s' "$meta" | jq -r '.isDraft')"
+          is_pre="$(printf '%s' "$meta" | jq -r '.isPrerelease')"
+          [ "$is_draft" = false ] && [ "$is_pre" = false ] || { echo "::error::$TARGET_TAG must be a published production release (draft=$is_draft prerelease=$is_pre)"; exit 1; }
+          assets="$(printf '%s' "$meta" | jq -r '[.assets[].name] | sort | join(" ")')"
+          required="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
+          for name in $required; do
+            printf ' %s ' "$assets" | grep -Fq " $name " || { echo "::error::$TARGET_TAG is missing required asset $name"; exit 1; }
+          done
+          echo "previous_latest=$current_latest" >> "$GITHUB_OUTPUT"
+
+      - name: Switch Latest to target_tag and verify live download redirects
+        env:
+          PREVIOUS_LATEST: ${{ steps.verify.outputs.previous_latest }}
+        run: |
+          set -euo pipefail
+          gh release edit "$TARGET_TAG" -R "$GITHUB_REPOSITORY" --latest
+          now_latest="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          [ "$now_latest" = "$TARGET_TAG" ] || { echo "::error::Latest is $now_latest, expected $TARGET_TAG"; exit 1; }
+          for asset in TakeoffPal-Setup.exe TakeoffPal-Mac-arm64.dmg TakeoffPal-Linux-x86_64.tar.gz; do
+            url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$asset"
+            code="$(curl -fsSIL -o /dev/null -w '%{http_code}' "$url")"
+            [ "$code" = 200 ] || { echo "::error::$url answered HTTP $code"; exit 1; }
+          done
+          {
+            echo "## Rollback complete: Latest restored to \`$TARGET_TAG\`"
+            echo ""
+            echo "- **Rolled back from:** \`${PREVIOUS_LATEST:-unknown}\`"
+            echo "- **Restored Latest:** \`$TARGET_TAG\`"
+            echo "- **Reason:** $REASON"
+            echo "- **Effect:** New downloads immediately serve \`$TARGET_TAG\`; remaining staged auto-update cohorts stop automatically."
+          } >> "$GITHUB_STEP_SUMMARY"
