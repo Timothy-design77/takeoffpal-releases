@@ -277,6 +277,7 @@ jobs:
               assert isinstance(stages, list) and stages, "rollout.stages must be a non-empty list"
               prev_h, prev_p = -1, -1
               for stage in stages:
+                  assert isinstance(stage, dict), f"rollout stage must be an object: {stage!r}"
                   h, p = stage.get("hours"), stage.get("percent")
                   assert type(h) is int and h >= 0 and h > prev_h, f"rollout hours must strictly increase: {stage!r}"
                   assert type(p) is int and 0 <= p <= 100 and p >= prev_p, f"rollout percent must be non-decreasing 0..100: {stage!r}"

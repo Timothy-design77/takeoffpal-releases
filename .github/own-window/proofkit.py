@@ -1,5 +1,6 @@
 """Own-window proof (T-709, Ship): the checks, screenshots and README every OS driver shares. Never writes the key or a session."""
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -72,38 +73,12 @@ class BrowserWatch(threading.Thread):
 
 
 def plan_pdf(path):
-    """A 3-page mixed-trade plan (A1.1, E1.1, M1.1) so hosted preflight checks multi-trade PDF import."""
-    pages = [
-        ('0.5 w 36 36 1152 720 re S 120 140 960 500 re S '
-         'BT /F1 22 Tf 60 720 Td (A1.1 ARCHITECTURAL FLOOR PLAN - made-up data) Tj ET'),
-        ('0.5 w 36 36 1152 720 re S 200 200 m 900 200 l 900 600 l 200 600 l h S '
-         'BT /F1 22 Tf 60 720 Td (E1.1 ELECTRICAL POWER PLAN - made-up data) Tj ET'),
-        ('0.5 w 36 36 1152 720 re S 180 180 840 440 re S '
-         'BT /F1 22 Tf 60 720 Td (M1.1 MECHANICAL PLAN - made-up data) Tj ET'),
-    ]
-    page_ids = [4 + i * 2 for i in range(len(pages))]
-    objects = [
-        '<< /Type /Catalog /Pages 2 0 R >>',
-        f'<< /Type /Pages /Kids [{" ".join(f"{pid} 0 R" for pid in page_ids)}] /Count {len(pages)} >>',
-        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-    ]
-    for i, content in enumerate(pages):
-        cid = 5 + i * 2
-        objects.append(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1224 792] '
-            f'/Resources << /Font << /F1 3 0 R >> >> /Contents {cid} 0 R >>'
-        )
-        objects.append(f'<< /Length {len(content)} >>\nstream\n{content}\nendstream')
-    body, offsets = '%PDF-1.4\n', []
-    for index, item in enumerate(objects):
-        offsets.append(len(body))
-        body += f'{index + 1} 0 obj\n{item}\nendobj\n'
-    xref = len(body)
-    body += f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n' + ''.join(f'{o:010d} 00000 n \n' for o in offsets)
-    body += f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_bytes(body.encode('latin-1'))
-    return Path(path)
+    """A 3-page mixed-trade plan (A1.1, E1.1, M1.1), reusing e2e/make_mixed_fixture.py."""
+    fixture = Path(__file__).resolve().parents[2] / 'e2e' / 'make_mixed_fixture.py'
+    spec = importlib.util.spec_from_file_location('make_mixed_fixture', fixture)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.write_mixed_pdf(Path(path))
 
 
 def wait(until, seconds, step=0.5):
