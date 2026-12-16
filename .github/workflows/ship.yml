@@ -8,8 +8,8 @@ name: Ship
 # download of the draft holds the same files, built from the same Estimator commit, that every check leg verified.
 # The update note (latest.json and .sig) is optional: a release without one offers installed builds nothing, so they
 # keep running what they have. The Linux .tar.gz (the AppImage, executable) must hold the AppImage checked here.
-# Setup.exe signed (windows-sign.yml) must be the LLC's, valid and timestamped; unsigned ships only while signing-policy.json
-# says windows "optional".
+# Setup.exe signed (windows-sign.yml) must be valid, timestamped and a CN listed in signing-policy.json signers;
+# unsigned ships only while signing-policy.json says windows "optional".
 on:
   workflow_dispatch:
     inputs:
@@ -127,7 +127,7 @@ jobs:
           path: ${{ runner.temp }}/verified/
           overwrite: true  # a re-run leg replaces its own record
           retention-days: 7
-      - name: Windows gate - signing-policy.json and Setup.exe decide; a signed Setup.exe must be the LLC's, valid and timestamped
+      - name: Windows gate - signing-policy.json and Setup.exe decide; a signed Setup.exe must be one of signers, valid and timestamped
         if: runner.os == 'Windows'
         shell: pwsh
         run: |

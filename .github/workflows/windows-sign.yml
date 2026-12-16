@@ -1,16 +1,22 @@
 name: Windows sign
-# Signs the Windows installer of one Build draft (build-<commit8>) in TakeoffPal LLC's name with SSL.com eSigner and puts
-# it back on the same draft. Start it by hand after Build, before the draft gets its public tag and Ship; it never
-# publishes. Build never calls it, so automatic builds never wait on the signing environment and stay unsigned.
+# Signs the Windows installer of one Build draft (build-<commit8>) and puts it back on the same draft. Start it by hand
+# after Build, before the draft gets its public tag and Ship; it never publishes. Build never calls it, so automatic
+# builds never wait on the signing environment and stay unsigned.
+# - Provider, on the signing environment: WINDOWS_SIGNING_PROVIDER is artifact-signing or esigner.
+#   artifact-signing uses Microsoft Artifact Signing (azure/login OIDC, then azure/artifact-signing-action) with the
+#   certificate profile's subject. esigner keeps SSL.com eSigner (CodeSignTool). Unset, or the chosen provider's values
+#   all unset: the run succeeds and the unsigned Setup.exe stays. Some but not all of that provider's values: the run fails.
 # - Only the approved build: the draft's Setup.exe must have the SHA-256 given at dispatch. Its build is unpacked and
 #   wrapped again by Estimator's Estimator.nsi at the draft's commit (only the reviewed one pinned below) with the pinned
 #   NSIS 3.11 that Build uses, so the uninstaller NSIS writes is signed too; the signed Setup.exe must unpack to exactly
 #   the same files. Estimator.nsi reaches the sign job encrypted to Build's hand-off key (a run's artifacts are public).
 # - The source job holds no signing credential (ship environment, for Estimator's read key only). The sign job runs in
-#   the `signing` environment (main only; Tim approves each run), which holds the four ES_* secrets; only the step that
-#   signs sees them, and the GitHub token only the steps that download or upload. CodeSignTool is pinned by SHA-256 and
-#   its output never reaches the log. Every signature must be valid, timestamped and the LLC's (check-signature.ps1).
-# - No ES_* secret set: the run succeeds and the unsigned Setup.exe stays. Some but not all: the run fails.
+#   the `signing` environment (main only; Tim approves each run). eSigner: only the step that signs sees the four ES_*
+#   secrets. Artifact Signing: no client secret; azure/login takes AZURE_CLIENT_ID, AZURE_TENANT_ID and
+#   AZURE_SUBSCRIPTION_ID, and the endpoint, account and certificate profile are variables. The GitHub token is only in
+#   the steps that download or upload. CodeSignTool is pinned by SHA-256 and its output never reaches the log. The
+#   Artifact Signing actions are pinned by commit. Every signature must be valid, timestamped and a CN listed in
+#   signing-policy.json signers (check-signature.ps1).
 # - Nothing on the draft changes until the last step, which first checks the draft still holds the approved Setup.exe.
 #   After it the draft holds a new SHA-256, so a rerun refuses; to sign again, dispatch with the draft's current one.
 #   Ship's own checks (Setup.exe against its .sha256, this gate) catch an upload cut off halfway.
@@ -34,8 +40,8 @@ env:
   TAG: ${{ inputs.tag }}
   SETUP_SHA256: ${{ inputs.setup_sha256 }}
   # Estimator's ship/windows/Estimator.nsi (LF, as Build checks it out) that this file was reviewed with. It compiles in
-  # the step holding the eSigner secrets, so only this reviewed script may run there: a change in Estimator needs a
-  # reviewed change of this pin. Its includes come from the pinned NSIS zip.
+  # the step that can sign (eSigner secrets, or the Azure CLI login from azure/login), so only this reviewed script may
+  # run there: a change in Estimator needs a reviewed change of this pin. Its includes come from the pinned NSIS zip.
   ESTIMATOR_NSI_SHA256: 391a2bef52c6166140c83b8eee5c11bd6a8db1edc1931480dd2fdab0b1b75375
 
 jobs:
@@ -115,6 +121,7 @@ jobs:
     environment: signing  # main only; Tim approves each run
     permissions:
       contents: write  # to replace Setup.exe on the draft
+      id-token: write  # azure/login OIDC; minted only when that step runs. eSigner does not request a token.
     env:
       COMMIT: ${{ needs.source.outputs.commit }}
       VERSION: ${{ needs.source.outputs.version }}
@@ -122,17 +129,43 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Which eSigner secrets are set (presence only, never the values)
+      - name: Which provider is selected, and whether its values are set (presence only, never the values)
         id: ready
         shell: bash
         env:
-          HAS: ${{ secrets.ES_USERNAME != '' }} ${{ secrets.ES_PASSWORD != '' }} ${{ secrets.ES_CREDENTIAL_ID != '' }} ${{ secrets.ES_TOTP_SECRET != '' }}
+          PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+          HAS_ES: ${{ secrets.ES_USERNAME != '' }} ${{ secrets.ES_PASSWORD != '' }} ${{ secrets.ES_CREDENTIAL_ID != '' }} ${{ secrets.ES_TOTP_SECRET != '' }}
+          HAS_AZURE: ${{ secrets.AZURE_CLIENT_ID != '' }} ${{ secrets.AZURE_TENANT_ID != '' }} ${{ secrets.AZURE_SUBSCRIPTION_ID != '' }} ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != '' }} ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT != '' }} ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE != '' }}
         run: |
-          case "$HAS" in
-            'false false false false') echo "No eSigner secret is set; the unsigned Setup.exe stays on the draft."; echo sign=false >> "$GITHUB_OUTPUT" ;;
-            'true true true true') echo sign=true >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::Set all four of ES_USERNAME ES_PASSWORD ES_CREDENTIAL_ID ES_TOTP_SECRET or none (set: $HAS)"; exit 1 ;;
+          set -eu
+          case "$PROVIDER" in
+            artifact-signing|esigner) ;;
+            '')
+              echo "::notice::WINDOWS_SIGNING_PROVIDER is not set. Set it to artifact-signing (Microsoft Artifact Signing; the Azure values are not configured yet) or esigner (SSL.com). The unsigned Setup.exe stays on the draft."
+              echo sign=false >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *) echo "::error::WINDOWS_SIGNING_PROVIDER must be artifact-signing or esigner, not '$PROVIDER'"; exit 1 ;;
           esac
+          if [ "$PROVIDER" = artifact-signing ]; then
+            case "$HAS_AZURE" in
+              'false false false false false false')
+                echo "::notice::Microsoft Artifact Signing is not configured yet. Set all six of AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID, AZURE_ARTIFACT_SIGNING_ENDPOINT, AZURE_ARTIFACT_SIGNING_ACCOUNT and AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE on the signing environment, or none. The unsigned Setup.exe stays on the draft."
+                echo sign=false >> "$GITHUB_OUTPUT"
+                ;;
+              'true true true true true true')
+                echo sign=true >> "$GITHUB_OUTPUT"
+                echo provider=artifact-signing >> "$GITHUB_OUTPUT"
+                ;;
+              *) echo "::error::Set all six of AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_ARTIFACT_SIGNING_ENDPOINT AZURE_ARTIFACT_SIGNING_ACCOUNT AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE or none (set: $HAS_AZURE)"; exit 1 ;;
+            esac
+          else
+            case "$HAS_ES" in
+              'false false false false') echo "No eSigner secret is set; the unsigned Setup.exe stays on the draft."; echo sign=false >> "$GITHUB_OUTPUT" ;;
+              'true true true true') echo sign=true >> "$GITHUB_OUTPUT"; echo provider=esigner >> "$GITHUB_OUTPUT" ;;
+              *) echo "::error::Set all four of ES_USERNAME ES_PASSWORD ES_CREDENTIAL_ID ES_TOTP_SECRET or none (set: $HAS_ES)"; exit 1 ;;
+            esac
+          fi
       - uses: actions/checkout@v4
         if: steps.ready.outputs.sign == 'true'
         with:
@@ -172,14 +205,18 @@ jobs:
           $source = (Get-Content -Raw -LiteralPath "$build\build-manifest.json" | ConvertFrom-Json).source_commit
           if ($source -cne $env:COMMIT) { Write-Error "The installer holds a build of '$source', not $env:COMMIT"; exit 1 }
           "BUILD=$build" >> $env:GITHUB_ENV
-      - name: Pinned NSIS 3.11 (as Build uses) and SSL.com's CodeSignTool 1.3.2, before any credential is present
+      - name: Pinned NSIS 3.11 (as Build uses); CodeSignTool 1.3.2 only for eSigner, before any credential is present
         if: steps.ready.outputs.sign == 'true'
+        env:
+          SIGN_PROVIDER: ${{ steps.ready.outputs.provider }}
         run: |
           $tools = "$env:RUNNER_TEMP\tools"
           New-Item -ItemType Directory $tools | Out-Null
           $pins = @{
             'https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/nsis-3.11.zip/download' = @('nsis.zip', 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1')
-            'https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.2/CodeSignTool-v1.3.2-windows.zip' = @('cst.zip', '4afc32e8b7f79bbe1de7e4e7049aaad4e0f754357613b9bbec0e3052f06fd36b')
+          }
+          if ($env:SIGN_PROVIDER -eq 'esigner') {
+            $pins['https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.2/CodeSignTool-v1.3.2-windows.zip'] = @('cst.zip', '4afc32e8b7f79bbe1de7e4e7049aaad4e0f754357613b9bbec0e3052f06fd36b')
           }
           foreach ($url in $pins.Keys) {
             $name, $sha = $pins[$url]
@@ -188,12 +225,80 @@ jobs:
             if ((Get-FileHash -LiteralPath "$tools\$name" -Algorithm SHA256).Hash.ToLower() -ne $sha) { Write-Error "$name is not the pinned download"; exit 1 }
           }
           Expand-Archive -LiteralPath "$tools\nsis.zip" -DestinationPath $tools
-          Expand-Archive -LiteralPath "$tools\cst.zip" -DestinationPath "$tools\cst"
           "MAKENSIS=$tools\nsis-3.11\makensis.exe" >> $env:GITHUB_ENV
-          "CODESIGNTOOL_DIR=$tools\cst" >> $env:GITHUB_ENV
-          "CODESIGNTOOL_JAVA=$env:JAVA_HOME_17_X64\bin\java.exe" >> $env:GITHUB_ENV  # not the 2019 JDK inside the zip
+          if ($env:SIGN_PROVIDER -eq 'esigner') {
+            Expand-Archive -LiteralPath "$tools\cst.zip" -DestinationPath "$tools\cst"
+            "CODESIGNTOOL_DIR=$tools\cst" >> $env:GITHUB_ENV
+            "CODESIGNTOOL_JAVA=$env:JAVA_HOME_17_X64\bin\java.exe" >> $env:GITHUB_ENV  # not the 2019 JDK inside the zip
+          }
+      # OIDC federated credential on the Entra app: subject
+      # repo:Timothy-design77/takeoffpal-releases:environment:signing, audience api://AzureADTokenExchange.
+      # No client secret. Role on the certificate profile: Artifact Signing Certificate Profile Signer.
+      - name: Azure login (OIDC federated credential)
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'artifact-signing'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: ArtifactSigning 0.1.8, the module inside azure/artifact-signing-action v2.0.0, for the NSIS uninstaller hook
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'artifact-signing'
+        run: |
+          # The action below signs Setup.exe. NSIS signs the uninstaller in the middle of makensis, where a GitHub
+          # action step cannot run, so the hook calls this same module. Keep the version equal to
+          # ARTIFACT_SIGNING_MODULE_VERSION in the pinned action.
+          Install-Module -Name ArtifactSigning -RequiredVersion 0.1.8 -Force -Repository PSGallery
+          Import-Module ArtifactSigning -RequiredVersion 0.1.8
+          Get-Command Invoke-ArtifactSigning | Out-Null
+      - name: Wrap the build again with Estimator's NSIS, signing the uninstaller with Artifact Signing as NSIS writes it
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'artifact-signing'
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+        run: |
+          $nsis = "$env:RUNNER_TEMP\nsis"
+          $out = "$env:RUNNER_TEMP\out"
+          New-Item -ItemType Directory $out | Out-Null
+          # The two helper scripts Setup packs come from the approved installer itself (the file check below compares them).
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP\unpacked\PLUGINSDIR\setup_install.ps1", "$env:RUNNER_TEMP\unpacked\uninstall.ps1" -Destination $nsis
+          $hook = "$env:GITHUB_WORKSPACE\.github\windows\artifact-sign.ps1"
+          # One line added to Estimator's script: NSIS hands each uninstaller it writes to the hook and stops unless it exits 0.
+          Add-Content -LiteralPath "$nsis\Estimator.nsi" -Value "`r`n!uninstfinalize 'pwsh -NoProfile -NonInteractive -File `"$hook`" `"%1`"' = 0"
+          Push-Location $nsis
+          & $env:MAKENSIS /V2 /DTESTER "/DBUILD=$env:BUILD" "/DVERSION=$env:VERSION" "/DOUTDIR=$out" Estimator.nsi
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          Move-Item -LiteralPath "$out\Estimator-Setup-$env:VERSION.exe" -Destination "$out\TakeoffPal-Setup.exe"
+      - name: Sign Setup.exe with Microsoft Artifact Signing
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'artifact-signing'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+          files: "${{ runner.temp }}\\out\\TakeoffPal-Setup.exe"
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+          cache-dependencies: false
+      - name: Setup.exe is valid, timestamped and one of the policy signers
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'artifact-signing'
+        run: |
+          & "$env:GITHUB_WORKSPACE\.github\windows\check-signature.ps1" "$env:RUNNER_TEMP\out\TakeoffPal-Setup.exe"
+          exit $LASTEXITCODE
       - name: Wrap the build again with Estimator's NSIS, signing the uninstaller as NSIS writes it, then sign Setup.exe
-        if: steps.ready.outputs.sign == 'true'
+        if: steps.ready.outputs.sign == 'true' && steps.ready.outputs.provider == 'esigner'
         env:
           ES_USERNAME: ${{ secrets.ES_USERNAME }}
           ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
@@ -239,4 +344,4 @@ jobs:
           if ($digest -ne "sha256:$env:SETUP_SHA256") { Write-Error "The draft changed while signing (Setup.exe is now '$digest')"; exit 1 }
           gh release upload $env:TAG -R $env:GITHUB_REPOSITORY --clobber "$out\TakeoffPal-Setup.exe" "$out\TakeoffPal-Setup.exe.sha256"
           if ($LASTEXITCODE) { exit 1 }
-          "Signed TakeoffPal-Setup.exe $sha is on draft $env:TAG" >> $env:GITHUB_STEP_SUMMARY
+          "Signed TakeoffPal-Setup.exe $sha is on draft $env:TAG (${{ steps.ready.outputs.provider }})" >> $env:GITHUB_STEP_SUMMARY

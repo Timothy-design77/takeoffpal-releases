@@ -1,5 +1,5 @@
 # Sign one file in place with SSL.com eSigner (CodeSignTool, cloud HSM; the OV certificate's key never leaves SSL.com),
-# then check it with check-signature.ps1: valid, timestamped and in signing-policy.json's signer's name.
+# then check it with check-signature.ps1: valid, timestamped and a CN listed in signing-policy.json signers.
 # windows-sign.yml runs it on Setup.exe and, as NSIS's !uninstfinalize hook, on the uninstaller.
 # Needs ES_USERNAME, ES_PASSWORD, ES_CREDENTIAL_ID, ES_TOTP_SECRET, CODESIGNTOOL_DIR and CODESIGNTOOL_JAVA.
 # CodeSignTool takes the credentials only as arguments; they stay on this one-use runner. Its output never reaches the
