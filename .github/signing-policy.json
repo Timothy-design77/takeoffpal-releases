@@ -1,8 +1,10 @@
 {
-  "_what": "Read by ship.yml. 'required': Ship refuses to publish that installer unless it is signed in the signer's name below, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state), but a signed installer must still be the signer's, and a latest.json naming mac publishes only under mac 'required'. apple_team_id is the signer's Apple Team ID: Mac signing and Ship's check of a signed DMG refuse to run until it is recorded here. Flip to 'required' in a reviewed commit right after the first signed release is Latest; never back without Tim's yes.",
+  "_what": "Read by ship.yml, prerelease.yml, and build.yml. 'required': Ship refuses to publish that installer unless it is signed in the signer's name below, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state), but a signed installer must still be the signer's, and a latest.json naming mac publishes only under mac 'required'. apple_team_id is the signer's Apple Team ID. update_public_key is the Ed25519 public key for app/update-feed.json and latest.json.sig. e2e_tester_keys and human_reviewer_keys map authorized identities to disjoint Ed25519 public keys (base64, 32 bytes) used to authenticate VM E2E records and human RC sign-offs; Ship and Pre-release fail closed until real keys are recorded here.",
   "windows": "optional",
   "mac": "optional",
   "apple_team_id": "",
   "signer": "TakeoffPal LLC",
-  "update_public_key": "AG5S/b6FWUAkhcCQg9AURS22uXSqneJt1bcYjtaU22U="
+  "update_public_key": "AG5S/b6FWUAkhcCQg9AURS22uXSqneJt1bcYjtaU22U=",
+  "e2e_tester_keys": {},
+  "human_reviewer_keys": {}
 }

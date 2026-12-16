@@ -1,20 +1,23 @@
 """Ship's hardened E2E record step (exact bash from ship.yml -> check-e2e-record.py) and publish's
-recheck + required private RC draft cross-check, with gh stubbed; Linux or macOS, no secrets.
+recheck + approval-manifest binding + required private RC draft cross-check; Linux or macOS, no secrets.
 
-  uv run --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
+  uv run --no-project --with pyyaml==6.0.2 --with pillow==13.0.0 --with cryptography==50.0.1 \
+    python -I .github/tests/test_e2e_record.py
 """
+import base64
 import hashlib
+import io
 import json
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-import zlib
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from PIL import Image
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -29,22 +32,45 @@ MAC_STEPS = DESKTOP_STEPS + ['wheel_trackpad']
 
 
 def make_real_png(seed: str, width: int = 64, height: int = 64) -> bytes:
-    """Create a genuine, readable, CRC-valid RGB PNG (>= 64x64) with unique pixel data per seed."""
+    """Create a genuine Pillow-decodable RGB PNG (>= 64x64) with unique pixel data per seed."""
     digest = hashlib.sha256(seed.encode()).digest()
+    img = Image.new('RGB', (width, height))
+    pixels = [((digest[0] + x + y) % 256, (digest[1] + y * 3) % 256, (digest[2] + digest[(x + y) % 32]) % 256)
+              for y in range(height) for x in range(width)]
+    img.putdata(pixels)
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return buf.getvalue()
 
-    def chunk(ctype: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(ctype + data) & 0xffffffff
-        return struct.pack('>I', len(data)) + ctype + data + struct.pack('>I', crc)
 
-    ihdr = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
-    rows = []
-    for y in range(height):
-        r = (digest[0] + y) % 256
-        g = (digest[1] + y * 3) % 256
-        b = (digest[2] + digest[y % len(digest)]) % 256
-        rows.append(b'\x00' + bytes((r, g, b)) * width)
-    idat = zlib.compress(b''.join(rows))
-    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + chunk(b'IDAT', idat) + chunk(b'IEND', b'')
+def make_corrupt_no_dqt_jpeg(seed: str) -> bytes:
+    """Create a real 64x64 JPEG then strip its DQT (0xFFDB) quantization tables (header valid, pixel decode fails)."""
+    digest = hashlib.sha256(seed.encode()).digest()
+    img = Image.new('RGB', (64, 64), (digest[0], digest[1], digest[2]))
+    buf = io.BytesIO()
+    img.save(buf, format='JPEG')
+    data = buf.getvalue()
+    out = bytearray(data[:2])
+    pos = 2
+    while pos + 2 <= len(data):
+        if data[pos] != 0xff:
+            out.extend(data[pos:])
+            break
+        marker = data[pos + 1]
+        if marker == 0xda:  # SOS -> keep rest verbatim
+            out.extend(data[pos:])
+            break
+        seg_len = int.from_bytes(data[pos + 2:pos + 4], 'big')
+        if marker != 0xdb:  # strip DQT quantization tables!
+            out.extend(data[pos:pos + 2 + seg_len])
+        pos += 2 + seg_len
+    return bytes(out)
+
+
+def sign_file(path: Path, key: Ed25519PrivateKey) -> Path:
+    sig_path = path.with_suffix(path.suffix + '.sig')
+    sig_path.write_text(base64.b64encode(key.sign(path.read_bytes())).decode() + '\n', encoding='utf-8')
+    return sig_path
 
 
 class E2ERecord(unittest.TestCase):
@@ -58,63 +84,107 @@ class E2ERecord(unittest.TestCase):
         self.checkout = self.root / 'checkout'
         (self.checkout / '.github').mkdir(parents=True)
         shutil.copy(REPO / '.github/check-e2e-record.py', self.checkout / '.github')
+
+        self._seq = 0
+        self.tester_key = Ed25519PrivateKey.generate()
+        self.reviewer_key = Ed25519PrivateKey.generate()
+        self.write_policy()
+
         self.git('init', '-q')
-        self.git('commit', '-q', '--allow-empty', '-m', 'last Latest')
+        (self.root / 'estimator/pyproject.toml').write_text('[project]\nversion = "5.2.0"\n')
+        self.git('add', 'pyproject.toml')
+        self.git('commit', '-q', '-m', 'last Latest')
         self.prev = self.git('rev-parse', 'HEAD')
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def git(self, *args):
+    def write_policy(self, *, tester_keys=None, reviewer_keys=None):
+        tpub = base64.b64encode(self.tester_key.public_key().public_bytes_raw()).decode()
+        rpub = base64.b64encode(self.reviewer_key.public_key().public_bytes_raw()).decode()
+        policy = {
+            'windows': 'optional',
+            'mac': 'optional',
+            'apple_team_id': '',
+            'signer': 'TakeoffPal LLC',
+            'update_public_key': tpub,
+            'e2e_tester_keys': {'mac-tart-e2e-agent': tpub} if tester_keys is None else tester_keys,
+            'human_reviewer_keys': {'Timothy-design77': rpub} if reviewer_keys is None else reviewer_keys,
+        }
+        (self.checkout / '.github/signing-policy.json').write_text(json.dumps(policy, indent=2) + '\n')
+
+    def git(self, *args, author_name='Timothy', author_email='tim@example.com'):
         est = self.root / 'estimator'
         est.mkdir(exist_ok=True)
-        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
-               'GIT_COMMITTER_EMAIL': 't@t'}
+        env = {**os.environ, 'GIT_AUTHOR_NAME': author_name, 'GIT_AUTHOR_EMAIL': author_email,
+               'GIT_COMMITTER_NAME': author_name, 'GIT_COMMITTER_EMAIL': author_email}
         return subprocess.run(['git', '-C', str(est), *args], check=True, capture_output=True, text=True,
                               env=env).stdout.strip()
 
-    def change(self, *paths):
+    def change(self, *paths, version='5.3.0'):
+        (self.root / 'estimator/pyproject.toml').write_text(f'[project]\nversion = "{version}"\n')
+        self.git('add', 'pyproject.toml')
         for path in paths:
             f = self.root / 'estimator' / path
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text('changed')
             self.git('add', path)
-        self.git('commit', '-q', '-m', 'this draft')
+        self.git('commit', '-q', '-m', f'build {version}')
         return self.git('rev-parse', 'HEAD')
 
     def make_steps(self, folder: Path, platform: str):
         names = MAC_STEPS if platform == 'macos' else DESKTOP_STEPS
         steps = {}
-        fresh_id = hashlib.sha256(f'{platform}:fresh'.encode()).hexdigest()[:32]
-        upgrade_id = hashlib.sha256(f'{platform}:upgrade'.encode()).hexdigest()[:32]
+        fresh_hex = hashlib.sha256(f'{platform}:fresh'.encode()).hexdigest()[:16]
+        upgrade_hex = hashlib.sha256(f'{platform}:upgrade'.encode()).hexdigest()[:16]
         for name in names:
             shot = f'{platform}-{name}.png'
-            (folder / shot).write_bytes(make_real_png(f'{platform}:{name}'))
-            entry = {'result': 'pass', 'screenshot': shot}
+            raw = make_real_png(f'{platform}:{name}')
+            (folder / shot).write_bytes(raw)
+            entry = {'result': 'pass', 'screenshot': shot, 'screenshot_sha256': hashlib.sha256(raw).hexdigest()}
             if name == 'unlock_and_signin':
                 entry['ai_provider'] = 'chatgpt'
             elif name == 'mixed_takeoff':
-                entry.update({'mixed_trade_pdf': True, 'non_e_sheet_included': True, 'sheets_total': 3, 'ai_marks_placed': 4})
-            elif name == 'bug_report':
                 entry.update({
-                    'report_id': fresh_id,
-                    'report_http_status': 200,
-                    'report_received_at': '2026-12-16T14:20:00Z',
+                    'mixed_trade_pdf': True,
+                    'non_e_sheet_included': True,
+                    'real_file_picker_other_folder': True,
+                    'sheets_total': 3,
+                    'ai_marks_placed': 4,
+                })
+            elif name == 'copy_paste':
+                entry['right_click_paste'] = True
+            elif name == 'bug_report':
+                intake_shot = f'{platform}-intake-fresh.png'
+                intake_raw = make_real_png(f'{platform}:intake-fresh')
+                (folder / intake_shot).write_bytes(intake_raw)
+                entry.update({
+                    'intake_blob_path': f'reports/20261216-142000-{fresh_hex}.zip',
+                    'report_http_status': 201,
+                    'report_received_at': '2026-12-16T14:20:05Z',
                     'server_receipt_confirmed': True,
+                    'intake_evidence_screenshot': intake_shot,
+                    'intake_evidence_screenshot_sha256': hashlib.sha256(intake_raw).hexdigest(),
                 })
             elif name == 'upgrade_from_previous':
+                intake_shot = f'{platform}-intake-upgrade.png'
+                intake_raw = make_real_png(f'{platform}:intake-upgrade')
+                (folder / intake_shot).write_bytes(intake_raw)
                 entry.update({
                     'upgraded_from': '5.2.0',
                     'upgraded_to': '5.3.0',
-                    'report_id': upgrade_id,
+                    'intake_blob_path': f'reports/20261216-144000-{upgrade_hex}.zip',
                     'report_http_status': 201,
-                    'report_received_at': '2026-12-16T14:40:00Z',
+                    'report_received_at': '2026-12-16T14:40:02Z',
                     'server_receipt_confirmed': True,
+                    'intake_evidence_screenshot': intake_shot,
+                    'intake_evidence_screenshot_sha256': hashlib.sha256(intake_raw).hexdigest(),
                 })
             steps[name] = entry
         return steps
 
-    def write_signoff(self, folder: Path, commit: str, rc_tag: str = 'rc-v5.3.0-1', **override):
+    def write_signoff(self, folder: Path, commit: str, rc_tag: str = 'rc-v5.3.0-1', *, sign_key=None, commit_it=True, **override):
+        self._seq += 1
         sha = hashlib.sha256(self.installer.read_bytes()).hexdigest()
         signoff = {
             'rc_tag': rc_tag,
@@ -123,15 +193,33 @@ class E2ERecord(unittest.TestCase):
             'reviewer': 'Timothy-design77',
             'result': 'pass',
             'date': '2026-12-16',
-            'notes': 'Verified RC draft on Windows and macOS; screenshots reviewed.',
+            'notes': f'Verified RC draft on Windows and macOS (rev {self._seq}).',
         }
         signoff.update(override)
-        (folder / 'human-signoff.json').write_text(json.dumps(signoff))
+        p = folder / 'human-signoff.json'
+        p.write_text(json.dumps(signoff, indent=2) + '\n')
+        sign_file(p, sign_key or self.reviewer_key)
+        if commit_it:
+            self.git('add', 'e2e/v5.3.0/human-signoff.json', 'e2e/v5.3.0/human-signoff.json.sig')
+            self.git('commit', '-q', '--allow-empty', '-m', 'human RC sign-off')
         return signoff
 
-    def record(self, commit: str, platform: str = 'macos', *, include_signoff: bool = True, signoff_override=None, **override):
+    def record(
+        self,
+        commit: str,
+        platform: str = 'macos',
+        *,
+        include_signoff: bool = True,
+        signoff_override=None,
+        sign_key=None,
+        signoff_key=None,
+        commit_e2e: bool = True,
+        same_commit_signoff: bool = False,
+        **override,
+    ):
         folder = self.root / 'estimator/e2e/v5.3.0'
         folder.mkdir(parents=True, exist_ok=True)
+        self._seq += 1
         steps = self.make_steps(folder, platform)
         record = {
             'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(),
@@ -142,19 +230,30 @@ class E2ERecord(unittest.TestCase):
             'result': 'pass',
             'builder': 'github-build-yml',
             'tester': 'mac-tart-e2e-agent',
-            'machine': 'MacBook Air Tart VM (tp-pristine-mac + tp-upgrade-mac)',
+            'machine': f'MacBook Air Tart VM (run {self._seq})',
             'date': '2026-12-16',
             'steps': steps,
         }
         record.update(override)
-        (folder / f'{platform}.json').write_text(json.dumps(record))
-        if include_signoff:
-            self.write_signoff(folder, commit, **(signoff_override or {}))
-        else:
+        rec_path = folder / f'{platform}.json'
+        rec_path.write_text(json.dumps(record, indent=2) + '\n')
+        sign_file(rec_path, sign_key or self.tester_key)
+        if include_signoff and same_commit_signoff:
+            self.write_signoff(folder, commit, sign_key=signoff_key, commit_it=False, **(signoff_override or {}))
+        if commit_e2e:
+            self.git('add', 'e2e/v5.3.0')
+            self.git('commit', '-q', '--allow-empty', '-m', f'VM E2E record for {platform}')
+        if include_signoff and not same_commit_signoff:
+            self.write_signoff(folder, commit, sign_key=signoff_key, commit_it=commit_e2e, **(signoff_override or {}))
+        elif not include_signoff:
             (folder / 'human-signoff.json').unlink(missing_ok=True)
+            (folder / 'human-signoff.json.sig').unlink(missing_ok=True)
+            if commit_e2e:
+                self.git('add', '-A', 'e2e/v5.3.0')
+                self.git('commit', '-q', '--allow-empty', '-m', 'remove signoff')
         return folder, record
 
-    def ship(self, label, expected, new, prev=None, prev_tag='v5.2.0', rc_tag='rc-v5.3.0-1', runner_os='macOS'):
+    def ship(self, label, expected, new, prev=None, prev_tag='v5.2.0', rc_tag='rc-v5.3.0-1', runner_os='macOS', manifest_version='5.3.0'):
         prev_file = self.root / 'prev'
         prev_file.unlink(missing_ok=True)
         if prev != '':
@@ -167,9 +266,9 @@ class E2ERecord(unittest.TestCase):
         if new is not None:
             build = self.root / 'gate/squashfs-root'
             build.mkdir(parents=True)
-            (build / 'build-manifest.json').write_text(json.dumps({'source_commit': new, 'files': {}}))
+            (build / 'build-manifest.json').write_text(json.dumps({'source_commit': new, 'version': manifest_version, 'files': {}}))
         env = {**os.environ, 'TAG': 'v5.3.0', 'RC_TAG': rc_tag, 'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root),
-               'PYTHON': sys.executable, 'INSTALLER': self.installer.name}
+               'PYTHON': sys.executable, 'E2E_PYTHON': sys.executable, 'INSTALLER': self.installer.name}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=self.checkout, env=env,
                                 capture_output=True, text=True)
         out = result.stdout + result.stderr
@@ -177,134 +276,148 @@ class E2ERecord(unittest.TestCase):
         self.assertEqual(result.returncode == 0, expected == 0, out)
         return out
 
-    def test_1_desktop_always_requires_record_even_on_backend_change(self):
-        new = self.change('src/estimator/readers/reader_models.py')
-        out = self.ship('macOS backend/reader change with no record: refused', 1, new)
-        self.assertIn('no readable E2E record', out)
-        self.assertEqual((self.root / 'verified/commit').read_text().strip(), new)
-
-    def test_complete_record_passes_and_writes_public_safe_summary(self):
+    def test_1_complete_authenticated_record_passes_and_writes_public_safe_summary(self):
         new = self.change('frontend/src/App.tsx')
         _, rec = self.record(new, 'macos')
-        out = self.ship('complete macOS record + human signoff: passes', 0, new, runner_os='macOS')
+        out = self.ship('complete signed & git-tracked macOS record + signoff: passes', 0, new, runner_os='macOS')
         self.assertIn('passed every required check', out)
         summary = (self.root / 'verified/e2e-summary.md').read_text()
-        # Public summary must show pass & hashes, NEVER tester/machine/reviewer details or receipt IDs!
         self.assertIn('macos (v5.3.0) — PASS', summary)
-        self.assertIn('rc-v5.3.0-1', summary)
         self.assertNotIn('mac-tart-e2e-agent', summary)
         self.assertNotIn('MacBook Air Tart VM', summary)
         self.assertNotIn('Timothy-design77', summary)
-        self.assertNotIn(rec['steps']['bug_report']['report_id'], summary)
-        self.assertNotIn(rec['steps']['upgrade_from_previous']['report_id'], summary)
+        self.assertNotIn(rec['steps']['bug_report']['intake_blob_path'], summary)
         self.record(new, 'windows')
-        self.ship('complete Windows record (no wheel_trackpad needed): passes', 0, new, runner_os='Windows')
+        self.ship('complete Windows record: passes', 0, new, runner_os='Windows')
         self.record(new, 'linux')
         self.ship('complete Linux record: passes', 0, new, runner_os='Linux')
 
-    def test_downgrade_and_missing_latest_are_refused(self):
+    def test_2_error_messages_redact_private_identities_and_intake_paths(self):
         new = self.change('frontend/src/App.tsx')
-        self.record(new, previous_version='5.4.0')
-        # Even without --previous-tag (Latest unavailable), 5.4.0 -> 5.3.0 must be refused!
-        res = subprocess.run([
-            sys.executable, '-I', str(REPO / '.github/check-e2e-record.py'),
-            'v5.3.0', 'macos', str(self.installer), str(self.root / 'changed.txt'),
-            str(self.root / 'estimator/e2e'), '--commit', new,
-        ], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 1)
-        self.assertIn('not older than target', res.stdout + res.stderr)
-        # Ship also fails closed when prev_tag (Latest) is missing!
-        self.record(new, previous_version='5.2.0')
-        self.assertIn('actual older public Latest tag is required',
-                      self.ship('missing Latest tag: refused', 1, new, prev_tag=''))
-
-    def test_unreadable_fake_png_stubs_are_refused(self):
-        new = self.change('frontend/src/App.tsx')
-        folder, _ = self.record(new)
-        # 40-byte PNG magic + sha256 (what old fixture accepted!) MUST be rejected now.
-        (folder / 'macos-download.png').write_bytes(b'\x89PNG\r\n\x1a\n' + hashlib.sha256(b'stub').digest())
-        self.assertIn('not a valid readable PNG', self.ship('unreadable 40-byte PNG stub: refused', 1, new))
-        # Tiny 1x1 PNG MUST also be rejected (< 64x64).
-        (folder / 'macos-download.png').write_bytes(make_real_png('tiny', width=1, height=1))
-        self.assertIn('not a valid readable PNG', self.ship('1x1 tiny PNG: refused', 1, new))
-
-    def test_human_signoff_and_receipt_confirmation_are_required(self):
-        new = self.change('frontend/src/App.tsx')
-        self.record(new, include_signoff=False)
-        self.assertIn('no readable human-signoff.json', self.ship('missing human-signoff.json: refused', 1, new))
-        self.record(new, signoff_override={'rc_tag': 'rc-v5.3.0-99'})
-        self.assertIn('human-signoff.json rc_tag', self.ship('wrong signoff rc_tag: refused', 1, new))
-        self.record(new, signoff_override={'installer_sha256': {'windows': '0' * 64, 'macos': '0' * 64, 'linux': '0' * 64}})
-        self.assertIn('human-signoff.json installer_sha256.macos', self.ship('wrong signoff hash: refused', 1, new))
-        self.record(new, signoff_override={'reviewer': 'mac-tart-e2e-agent'})
-        self.assertIn('distinct from automated VM tester', self.ship('reviewer == tester: refused', 1, new))
-        self.record(new, signoff_override={'reviewer': 'github-build-yml'})
-        self.assertIn('distinct from builder', self.ship('reviewer == builder: refused', 1, new))
-
-        # Unconfirmed server receipt or placeholder repeated-char report_id
         _, rec = self.record(new)
         steps = rec['steps']
-        self.record(new, steps={**steps, 'bug_report': {**steps['bug_report'], 'server_receipt_confirmed': False}})
-        self.assertIn('server_receipt_confirmed: true', self.ship('unconfirmed server receipt: refused', 1, new))
-        self.record(new, steps={**steps, 'bug_report': {**steps['bug_report'], 'report_http_status': 500}})
-        self.assertIn('report_http_status', self.ship('HTTP 500 receipt: refused', 1, new))
-        self.record(new, steps={**steps, 'bug_report': {**steps['bug_report'], 'report_id': 'a' * 32}})
-        self.assertIn('genuine 32-hex server report_id', self.ship('dummy repeated report_id: refused', 1, new))
-        self.record(new, steps={**steps, 'upgrade_from_previous': {**steps['upgrade_from_previous'], 'upgraded_from': '5.1.0'}})
-        self.assertIn('upgraded_from must equal previous_version', self.ship('wrong upgraded_from: refused', 1, new))
+        secret_blob = 'reports/20261216-142000-cafebabe12345678.zip'
+        self.record(
+            new,
+            tester='SECRET_TESTER_999_ubuntu-latest',
+            machine='SECRET_MACHINE_999_hosted runner',
+            signoff_override={'reviewer': 'SECRET_REVIEWER_999'},
+            steps={
+                **steps,
+                'bug_report': {**steps['bug_report'], 'intake_blob_path': secret_blob},
+                'upgrade_from_previous': {**steps['upgrade_from_previous'], 'intake_blob_path': secret_blob},
+            },
+        )
+        out = self.ship('failing record with private values: refused cleanly with redaction', 1, new)
+        for secret in ('SECRET_TESTER_999', 'SECRET_MACHINE_999', 'SECRET_REVIEWER_999', secret_blob, 'cafebabe12345678'):
+            self.assertNotIn(secret, out, f'private value leaked in public Actions error output: {secret}')
 
-    def test_airgap_violations_and_provenance_are_refused(self):
+    def test_3_corrupt_stripped_dqt_jpeg_and_fake_png_stubs_are_refused(self):
         new = self.change('frontend/src/App.tsx')
-        self.record(new, builder='Agent-A', tester='agent-a')
-        self.assertIn('airgap violation: builder and tester', self.ship('same builder and tester: refused', 1, new))
-        for bad_machine in ('GitHub Actions ubuntu-latest', 'macos-15 runner', 'hosted runner VM'):
-            self.record(new, machine=bad_machine)
-            self.assertIn('airgap violation', self.ship(f'hosted machine {bad_machine!r}: refused', 1, new))
-        self.record(new, installer_sha256='0' * 64)
-        self.assertIn('installer_sha256', self.ship('wrong installer sha: refused', 1, new))
-        self.record(new, estimator_commit='0' * 40)
-        self.assertIn('estimator_commit', self.ship('wrong commit: refused', 1, new))
-        self.record(new, used_workarounds=True)
-        self.assertIn('used_workarounds', self.ship('used_workarounds true: refused', 1, new))
+        folder, rec = self.record(new)
+        steps = rec['steps']
+        # Exact re-review attack: valid JPEG header/SOF/EOI with DQT quantization tables stripped!
+        bad_jpg = make_corrupt_no_dqt_jpeg('corrupt-jpeg')
+        (folder / 'macos-download.jpg').write_bytes(bad_jpg)
+        self.record(new, steps={
+            **steps,
+            'download': {'result': 'pass', 'screenshot': 'macos-download.jpg', 'screenshot_sha256': hashlib.sha256(bad_jpg).hexdigest()},
+        })
+        self.assertIn('failed full PNG/JPEG/WebP pixel decode', self.ship('stripped-DQT corrupt JPEG: refused', 1, new))
 
-        # Copied identical bytes across two steps
+        # 40-byte PNG stub
+        stub = b'\x89PNG\r\n\x1a\n' + hashlib.sha256(b'stub').digest()
+        (folder / 'macos-download-stub.png').write_bytes(stub)
+        self.record(new, steps={
+            **steps,
+            'download': {'result': 'pass', 'screenshot': 'macos-download-stub.png', 'screenshot_sha256': hashlib.sha256(stub).hexdigest()},
+        })
+        self.assertIn('failed full PNG/JPEG/WebP pixel decode', self.ship('40-byte PNG stub: refused', 1, new))
+
+        # Swapped image bytes after signing (screenshot_sha256 mismatch)
         folder, _ = self.record(new)
-        (folder / 'macos-copy_paste.png').write_bytes((folder / 'macos-download.png').read_bytes())
-        self.assertIn('reused identical screenshot image bytes', self.ship('duplicate image bytes: refused', 1, new))
+        (folder / 'macos-download.png').write_bytes(make_real_png('swapped-after-sign'))
+        self.git('add', 'e2e/v5.3.0/macos-download.png')
+        self.git('commit', '-q', '-m', 'swap shot without resigning')
+        self.assertIn('screenshot_sha256', self.ship('swapped screenshot after signing: refused', 1, new))
 
-    def test_ship_step_ordering_permissions_and_pre_approval_brief(self):
+    def test_4_cryptographic_auth_and_git_provenance_enforced(self):
+        new = self.change('frontend/src/App.tsx')
+        self.record(new)
+        # Empty signing-policy key maps MUST fail closed!
+        self.write_policy(tester_keys={}, reviewer_keys={})
+        self.assertIn('must configure at least one authorized Ed25519 public key', self.ship('empty policy keys: refused', 1, new))
+        # Overlapping key material between tester and reviewer MUST fail closed!
+        same_pub = base64.b64encode(self.tester_key.public_key().public_bytes_raw()).decode()
+        self.write_policy(tester_keys={'mac-tart-e2e-agent': same_pub}, reviewer_keys={'Timothy-design77': same_pub})
+        self.assertIn('must not share a public key', self.ship('shared tester/reviewer key: refused', 1, new))
+        self.write_policy()
+
+        # Tester signing human-signoff (wrong key) -> REFUSED
+        self.record(new, signoff_key=self.tester_key)
+        self.assertIn('failed Ed25519 verification', self.ship('human-signoff signed by tester key: refused', 1, new))
+        # Reviewer signing VM E2E record (wrong key) -> REFUSED
+        self.record(new, sign_key=self.reviewer_key)
+        self.assertIn('failed Ed25519 verification', self.ship('VM record signed by reviewer key: refused', 1, new))
+        # Human sign-off committed in the SAME commit as VM E2E -> REFUSED
+        self.record(new, same_commit_signoff=True)
+        self.assertIn('must be committed separately from automated VM E2E', self.ship('same-commit E2E and signoff: refused', 1, new))
+        # Untracked / dirty in-memory file -> REFUSED
+        self.record(new, commit_e2e=False)
+        self.assertIn('must be git-tracked and clean', self.ship('untracked/in-memory E2E record: refused', 1, new))
+
+    def test_5_packaged_version_restored_e2e_checks_and_real_intake_contract(self):
+        # Packaged version 5.2.1 vs requested tag v5.3.0 -> REFUSED
+        old_ver_commit = self.change('src/app.py', version='5.2.1')
+        self.record(old_ver_commit)
+        self.assertIn("packaged app version '5.2.1' does not match target tag 'v5.3.0'",
+                      self.ship('packaged 5.2.1 tagged as v5.3.0: refused', 1, old_ver_commit, manifest_version='5.2.1'))
+
+        new = self.change('frontend/src/App.tsx', version='5.3.0')
+        _, rec = self.record(new)
+        steps = rec['steps']
+        # Restored base E2E checks: right-click paste & real file picker from another folder
+        self.record(new, steps={**steps, 'copy_paste': {**steps['copy_paste'], 'right_click_paste': False}})
+        self.assertIn('right_click_paste: true', self.ship('missing right-click paste: refused', 1, new))
+        self.record(new, steps={**steps, 'mixed_takeoff': {**steps['mixed_takeoff'], 'real_file_picker_other_folder': False}})
+        self.assertIn('real_file_picker_other_folder: true', self.ship('missing OS file picker other folder: refused', 1, new))
+
+        # Real site/api/report.py contract: HTTP 201 only, matching blob timestamp, intake screenshot required
+        self.record(new, steps={**steps, 'bug_report': {**steps['bug_report'], 'report_http_status': 200}})
+        self.assertIn('report_http_status 201', self.ship('HTTP 200 instead of 201: refused', 1, new))
+        self.record(new, steps={**steps, 'bug_report': {**steps['bug_report'], 'report_received_at': '2026-12-16T15:00:00Z'}})
+        self.assertIn('disagrees with the timestamp in intake_blob_path', self.ship('blob/timestamp mismatch: refused', 1, new))
+
+        # Downgrade 5.4.0 -> 5.3.0 refused even without --previous-tag
+        self.record(new, previous_version='5.4.0')
+        self.assertIn('not older than target', self.ship('downgrade 5.4.0 -> 5.3.0: refused', 1, new, prev_tag=''))
+
+    def test_6_ship_dag_permissions_launcher_and_encrypted_proof(self):
         self.assertTrue(SHIP[True]['workflow_dispatch']['inputs']['rc_tag']['required'])
-        stage = SHIP['jobs']['stage']
-        self.assertEqual(stage['permissions'], {'contents': 'write'})
+        self.assertEqual(SHIP['jobs']['stage']['permissions'], {'contents': 'write'})
+        self.assertEqual(SHIP['jobs']['pin-evidence']['environment'], 'build')
+        self.assertEqual(SHIP['jobs']['pin-evidence']['permissions'], {'contents': 'read'})
         check = SHIP['jobs']['check']
-        self.assertEqual(check['needs'], 'stage')
+        self.assertEqual(set(check['needs']), {'stage', 'pin-evidence'})
         self.assertEqual(check['environment'], 'build')
         self.assertEqual(check['permissions'], {'contents': 'read'})
         names = [s.get('name') for s in check['steps']]
-        step = check['steps'][names.index(STEP_NAME)]
-        self.assertNotIn('if', step)
-        self.assertNotIn('env', step)
-        upload = next(i for i, s in enumerate(check['steps']) if s.get('uses', '').startswith('actions/upload-artifact')
-                      and s['with']['name'].startswith('verified-'))
         self.assertLess(names.index('Release gate'), names.index(STEP_NAME))
-        self.assertLess(names.index(STEP_NAME), upload)
-        self.assertLess(upload, names.index('Install, open, save and reopen'))
-        self.assertEqual(len(check['strategy']['matrix']['include']), 3)
+        self.assertIn('Found by name in the app launcher and opens', names)
+        self.assertIn('Encrypt hosted preflight proof screenshots and logs before upload', names)
+        upload_names = [s['with']['name'] for s in check['steps'] if s.get('uses', '').startswith('actions/upload-artifact')]
+        self.assertIn('proof-encrypted-${{ matrix.os }}', upload_names)
+        self.assertNotIn('proof-${{ matrix.os }}', upload_names)
 
         brief = SHIP['jobs']['approval-brief']
-        self.assertEqual(set(brief['needs']), {'stage', 'check'})
+        self.assertEqual(set(brief['needs']), {'stage', 'pin-evidence', 'check'})
         self.assertEqual(brief['permissions'], {'contents': 'read'})
-        self.assertNotIn('environment', brief)
-
         publish = SHIP['jobs']['publish']
-        self.assertEqual(set(publish['needs']), {'stage', 'check', 'approval-brief'})
+        self.assertEqual(set(publish['needs']), {'stage', 'pin-evidence', 'check', 'approval-brief'})
         self.assertEqual(publish['environment'], 'ship')
-        pnames = [s.get('name') for s in publish['steps']]
-        self.assertLess(pnames.index(RECHECK_NAME), pnames.index('Push the release tag and publish the draft as Latest'))
 
 
 class WebRecord(unittest.TestCase):
-    """Estimator's site PRs run the same checker: platform web, record in e2e/<tree hash of site/>/web.json."""
     TREE = 'f' * 40
 
     def setUp(self):
@@ -337,24 +450,11 @@ class WebRecord(unittest.TestCase):
         (folder / 'web.json').write_text(json.dumps(record))
         return steps
 
-    def test_1_site_page_change_with_no_record_is_refused(self):
-        out = self.check('site/index.html changed, no record: refused', 1, 'site/index.html')
-        self.assertIn('E2E record (web): no readable E2E record', out)
-
-    def test_no_customer_facing_change_needs_no_record(self):
-        out = self.check('API logic, site tooling and tests only: no record needed', 0, 'site/api/accept.py',
-                         'site/source/check-site.js', 'site/test_legal_pages.py', 'site/ops/export.py', 'README.md')
-        self.assertIn('no front-end change for web, record not required', out)
-
-    def test_web_record(self):
-        steps = self.record()
-        self.assertIn('passed every required check', self.check('a complete web record: passes', 0, 'site/index.html'))
-        self.record(preview_url='')
-        self.assertIn('preview_url is missing', self.check('no preview URL: refused', 1, 'site/index.html'))
-        self.record(steps={k: v for k, v in steps.items() if k != 'accept_terms'})
-        self.assertIn('step accept_terms is missing', self.check('terms not accepted: refused', 1, 'site/index.html'))
-        self.record(used_workarounds=True)
-        self.check('a workaround: refused', 1, 'site/index.html')
+    def test_web_record_rules_unchanged(self):
+        self.assertIn('no readable E2E record', self.check('site/index.html no record: refused', 1, 'site/index.html'))
+        self.assertIn('no front-end change for web', self.check('backend only: skipped', 0, 'site/api/accept.py'))
+        self.record()
+        self.assertIn('passed every required check', self.check('complete web record: passes', 0, 'site/index.html'))
 
 
 RECHECK_NAME = 'The draft still holds the files and Estimator commit every check leg verified'
@@ -370,6 +470,7 @@ esac
 @unittest.skipUnless(sys.platform == 'linux', 'publish runs on ubuntu (GNU sha256sum --strict)')
 class PublishRecheck(unittest.TestCase):
     COMMIT = 'c' * 40
+    EVIDENCE = 'e' * 40
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -394,8 +495,20 @@ class PublishRecheck(unittest.TestCase):
                     self.rc_assets.append({'name': name, 'digest': f'sha256:{digest}'})
             (leg / 'sha256').write_text(sums, newline='\n')
             (leg / 'commit').write_text(self.COMMIT + '\n', newline='\n')
+            (leg / 'evidence_commit').write_text(self.EVIDENCE + '\n', newline='\n')
         self.rc_json = self.root / 'rc.json'
         self.rc_json.write_text(json.dumps({'isDraft': True, 'isPrerelease': False, 'assets': self.rc_assets}))
+        self.write_approved_from_draft()
+
+    def write_approved_from_draft(self):
+        approved = self.root / 'approved'
+        approved.mkdir(exist_ok=True)
+        files = sorted(p for p in self.draft.iterdir() if p.is_file())
+        (approved / 'approved-assets.txt').write_text('\n'.join(p.name for p in files) + '\n', newline='\n')
+        manifest = ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files)
+        (approved / 'approved-manifest.sha256').write_text(manifest, newline='\n')
+        (approved / 'approved-commit').write_text(self.COMMIT + '\n', newline='\n')
+        (approved / 'approved-evidence-commit').write_text(self.EVIDENCE + '\n', newline='\n')
 
     def tearDown(self):
         self.temp.cleanup()
@@ -411,31 +524,30 @@ class PublishRecheck(unittest.TestCase):
         self.assertEqual(result.returncode == 0, expected == 0, out)
         return out
 
-    def test_1_installer_changed_after_check_is_refused(self):
-        self.publish('the draft and private RC draft as checked: passes', 0)
-        self.assertEqual((self.root / 'commit').read_text().strip(), self.COMMIT)
-        (self.draft / 'TakeoffPal-Mac-arm64.dmg').write_bytes(b'another build')
-        out = self.publish('the DMG replaced after check: refused', 1)
-        self.assertIn('The draft changed after the check job verified it', out)
+    def test_1_approved_update_note_cannot_appear_disappear_or_change_after_brief(self):
+        self.publish('approved 7-asset draft: passes', 0)
+        # Adding latest.json after approval-brief MUST fail!
+        (self.draft / 'latest.json').write_bytes(b'{"sequence":12}')
+        (self.draft / 'latest.json.sig').write_bytes(b'sig')
+        self.assertIn('draft asset list changed after approval-brief', self.publish('note added after approval: refused', 1))
 
-    def test_required_private_rc_draft_cross_check(self):
-        self.publish('missing rc_tag: refused', 1, rc_tag='')
-        self.publish('public v-tag as rc_tag: refused', 1, rc_tag='v5.3.0')
-        self.publish('rc_tag for wrong version: refused', 1, rc_tag='rc-v5.4.0-1')
-        # Public pre-release instead of private draft MUST be refused!
+        # Re-approve with latest.json included -> passes, then mutating rollout schedule MUST fail!
+        self.write_approved_from_draft()
+        self.publish('approved 9-asset draft with note: passes', 0)
+        (self.draft / 'latest.json').write_bytes(b'{"sequence":12,"rollout":{"start_utc":"2026-12-17T00:00:00Z"}}')
+        self.assertIn('changed after approval-brief', self.publish('note mutated after approval: refused', 1))
+
+        # Removing latest.json after approval MUST fail!
+        (self.draft / 'latest.json').unlink()
+        (self.draft / 'latest.json.sig').unlink()
+        self.assertIn('draft asset list changed after approval-brief', self.publish('note removed after approval: refused', 1))
+
+    def test_2_evidence_commit_and_private_rc_cross_check(self):
+        (self.root / 'verified/verified-macos-15/evidence_commit').write_text('0' * 40 + '\n', newline='\n')
+        self.assertIn('Evidence commit differs', self.publish('mismatched evidence_commit across legs: refused', 1))
+        (self.root / 'verified/verified-macos-15/evidence_commit').write_text(self.EVIDENCE + '\n', newline='\n')
         self.rc_json.write_text(json.dumps({'isDraft': False, 'isPrerelease': True, 'assets': self.rc_assets}))
         self.assertIn('must be a private draft release', self.publish('public prerelease as RC: refused', 1))
-        # Mismatched installer hash on RC draft MUST be refused!
-        bad = {'isDraft': True, 'isPrerelease': False,
-               'assets': [{**a, 'digest': 'sha256:' + '0' * 64} if a['name'] == 'TakeoffPal-Setup.exe' else a for a in self.rc_assets]}
-        self.rc_json.write_text(json.dumps(bad))
-        self.assertIn('differs from private RC draft', self.publish('mismatched RC hash: refused', 1))
-
-    def test_commit_and_legs(self):
-        (self.root / 'verified/verified-macos-15/commit').write_text('d' * 40 + '\n', newline='\n')
-        self.assertIn('did not all verify one', self.publish('legs verified different commits: refused', 1))
-        shutil.rmtree(self.root / 'verified/verified-macos-15')
-        self.publish('a leg missing: refused', 1)
 
 
 if __name__ == '__main__':

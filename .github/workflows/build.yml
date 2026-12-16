@@ -8,7 +8,7 @@ name: Build
 # - `draft` runs zero Estimator code, decrypts the encrypted handoff, and writes private draft build-<commit8>.
 # - `mac` wraps the Mac zip into a DMG on the same private draft.
 # - `preflight` calls install-test.yml: its `stage` job transfers the private draft encrypted to `install`, which runs
-#   the installers on all 3 OSes with read-only contents permission and zero publish credentials.
+#   the installers on all 3 OSes with read-only contents permission and encrypts proof artifacts before upload.
 on:
   workflow_dispatch:
     inputs:
@@ -53,6 +53,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
         run: |
           set -eu
+          [ -n "${DEPLOY_KEY:-}" ] || { echo "::error::ESTIMATOR_DEPLOY_KEY is missing from environment 'build' — create environment 'build' (main only) with the read-only Estimator deploy key before running."; exit 1; }
           echo "$COMMIT" | grep -qxE '[0-9a-f]{40}'
           if [ -n "$FEED_SEQUENCE" ]; then
             echo "$FEED_SEQUENCE" | grep -qxE '[1-9][0-9]*' || { echo "::error::sequence must be a positive integer, not: $FEED_SEQUENCE"; exit 1; }
@@ -106,7 +107,7 @@ jobs:
           cd "$RUNNER_TEMP/out"
           mapfile -t files < <(find . -type f \( -name 'TakeoffPal-Linux-x86_64.*' -o -name 'TakeoffPal-Mac-arm64.zip*' -o -name 'TakeoffPal-Setup.exe*' \))
           printf '%s\n' "$HANDOFF_PUBLIC_KEY" > handoff.pem
-          mkdir ../handoff && openssl rand -hex 32 | tr -d '\r\n' > key  # a one-time key (no line end, so Windows and Linux agree), itself encrypted to the draft job's key
+          mkdir ../handoff && openssl rand -hex 32 | tr -d '\r\n' > key
           openssl pkeyutl -encrypt -pubin -inkey handoff.pem -pkeyopt rsa_padding_mode:oaep -in key -out ../handoff/key
           for f in "${files[@]}"; do openssl enc -aes-256-cbc -pbkdf2 -pass file:key -in "$f" -out "../handoff/${f##*/}"; done
           rm key
@@ -115,8 +116,8 @@ jobs:
           name: ${{ runner.os }}
           if-no-files-found: error
           path: ${{ runner.temp }}/handoff
-          retention-days: 1  # read once by the draft job
-          compression-level: 0  # ciphertext does not compress
+          retention-days: 1
+          compression-level: 0
 
   windows:
     runs-on: windows-latest

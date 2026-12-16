@@ -2,11 +2,12 @@ name: Pre-release
 # Private human-tester RC channel, strictly airgapped from public releases, Latest, and the auto-update feed.
 # NEVER publishes a public release on this public repository: promotes one verified Build draft (build-<commit8>)
 # ONLY into a PRIVATE GitHub Draft release (rc-v<version>-<N>, isDraft == true, never Latest, never latest.json).
-# Customers cannot see private drafts, tester details, screenshots, or receipt IDs (E2E proof lives in private Estimator).
-# Airgap:
-# - `stage` (ubuntu-latest, contents: write, zero Estimator/installer code) validates the draft, encrypts files to HANDOFF_PUBLIC_KEY.
-# - `verify` (3 OSes, environment: build, contents: read) runs release_gate.py and check-e2e-record.py against private Estimator/e2e
-#   with zero release-creation permission.
+# Customers cannot see private drafts, tester details, screenshots, or intake paths (E2E proof lives in private Estimator).
+# Airgap & provenance:
+# - `stage` (ubuntu-latest, contents: write, zero Estimator/installer code) validates the draft and encrypts files to HANDOFF_PUBLIC_KEY.
+# - `pin-evidence` (ubuntu-latest, environment: build, contents: read) pins ONE Estimator evidence commit across all 3 OS legs.
+# - `verify` (3 OSes, environment: build, contents: read) runs release_gate.py, verifies packaged app version matches target_version,
+#   and runs Pillow + Ed25519 + git-provenance check-e2e-record.py against private Estimator/e2e at the single pinned evidence commit.
 # - `create-rc-draft` (ubuntu-latest, contents: write, zero Ship credentials) creates ONLY a private draft and asserts that
 #   isDraft == true, Latest did not change, and the public release count did not change.
 on:
@@ -21,6 +22,10 @@ on:
       target_version:
         description: Target release version whose private Estimator e2e/v5.x.y/ records match this draft (v5.x.y)
         required: true
+      evidence_commit:
+        description: Optional 40-char Estimator combo/v5.2.0 commit pinning private e2e/ proof (blank = pin current HEAD once)
+        required: false
+        default: ''
       notes:
         description: Optional short plain-English summary of what changed for human testers
         required: false
@@ -35,6 +40,7 @@ env:
   DRAFT_TAG: ${{ inputs.draft_tag }}
   RC_TAG: ${{ inputs.rc_tag }}
   TARGET_VERSION: ${{ inputs.target_version }}
+  EVIDENCE_INPUT: ${{ inputs.evidence_commit }}
   TESTER_NOTES: ${{ inputs.notes }}
 
 jobs:
@@ -117,8 +123,39 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  pin-evidence:
+    # Pins ONE private Estimator revision so all three OS verification legs read the exact same evidence tree.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: build  # read-only ESTIMATOR_DEPLOY_KEY only
+    permissions:
+      contents: read
+    outputs:
+      evidence_commit: ${{ steps.pin.outputs.evidence_commit }}
+    steps:
+      - name: Pin one private Estimator combo/v5.2.0 evidence commit
+        id: pin
+        env:
+          DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${DEPLOY_KEY:-}" ] || { echo "::error::ESTIMATOR_DEPLOY_KEY is missing from environment 'build' — configure environment 'build' (main only) before running."; exit 1; }
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
+          GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git clone -q --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
+          rm -f "$RUNNER_TEMP/estimator-key"
+          if [ -n "$EVIDENCE_INPUT" ]; then
+            echo "$EVIDENCE_INPUT" | grep -qxE '[0-9a-f]{40}' || { echo "::error::evidence_commit must be a 40-char lowercase hex SHA"; exit 1; }
+            git -C "$RUNNER_TEMP/estimator" merge-base --is-ancestor "$EVIDENCE_INPUT" HEAD || { echo "::error::evidence_commit $EVIDENCE_INPUT is not on combo/v5.2.0"; exit 1; }
+            pinned="$EVIDENCE_INPUT"
+          else
+            pinned="$(git -C "$RUNNER_TEMP/estimator" rev-parse HEAD)"
+          fi
+          echo "Pinned private evidence commit: $pinned"
+          echo "evidence_commit=$pinned" >> "$GITHUB_OUTPUT"
+
   verify:
-    needs: stage
+    needs: [stage, pin-evidence]
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +170,7 @@ jobs:
       contents: read  # Zero release-creation permission where Estimator code runs.
     env:
       INSTALLER: ${{ matrix.installer }}
+      EVIDENCE_COMMIT: ${{ needs.pin-evidence.outputs.evidence_commit }}
     defaults:
       run:
         shell: bash
@@ -185,32 +223,57 @@ jobs:
           assert hashlib.sha256(open(f'{root}/in/{inst}', 'rb').read()).hexdigest() == open(f'{root}/in/{inst}.sha256', encoding='utf-8').read().split()[0]
           open(f'{root}/verified/sha256', 'w', encoding='utf-8', newline='\n').writelines(lines)
           EOF
-      - name: Estimator at combo/v5.2.0
+      - name: Estimator at pinned evidence commit on combo/v5.2.0
         env:
           DEPLOY_KEY: ${{ secrets.ESTIMATOR_DEPLOY_KEY }}
         run: |
           set -eu
+          [ -n "${DEPLOY_KEY:-}" ] || { echo "::error::ESTIMATOR_DEPLOY_KEY is missing from environment 'build'"; exit 1; }
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/estimator-key" && chmod 600 "$RUNNER_TEMP/estimator-key"
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/estimator-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git clone -q --single-branch --branch combo/v5.2.0 git@github.com:Timothy-design77/Estimator.git "$RUNNER_TEMP/estimator"
           rm "$RUNNER_TEMP/estimator-key"
+          git -C "$RUNNER_TEMP/estimator" checkout -q "$EVIDENCE_COMMIT"
+          echo "$EVIDENCE_COMMIT" > "$RUNNER_TEMP/verified/evidence_commit"
       - name: Release gate
         run: |
           set -eu
           chmod +x "$RUNNER_TEMP/in/$INSTALLER"
           "$PYTHON" -I "$RUNNER_TEMP/estimator/ship/release_gate.py" "$RUNNER_TEMP/in/$INSTALLER" "$RUNNER_TEMP/gate" --7z 7z \
             --merged-into origin/combo/v5.2.0
-      - name: Independent installed E2E record in private Estimator matches exact installer and commit
+      - name: Independent installed E2E record and packaged version match target_version
         run: |
           set -euo pipefail
           # shellcheck disable=SC2016 # $PLUGINSDIR is a literal folder name in the Windows unpack
-          new="$("$PYTHON" -I -c 'import glob, json, sys; [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle") for p in glob.glob(f"{sys.argv[1]}/{d}/build-manifest.json")]; print(json.load(open(m))["source_commit"], end="")' "$RUNNER_TEMP/gate")"
-          echo "$new" > "$RUNNER_TEMP/verified/commit"
+          "$PYTHON" -I - "$RUNNER_TEMP/gate" "$RUNNER_TEMP/estimator" "$RUNNER_TEMP/verified" <<'EOF'
+          import glob, json, pathlib, plistlib, subprocess, sys, tomllib
+          gate, est, out = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+          [m] = [p for d in ("$PLUGINSDIR/build", "squashfs-root", "*.app/Contents/Resources/bundle")
+                 for p in glob.glob(f"{gate}/{d}/build-manifest.json")]
+          manifest = json.loads(pathlib.Path(m).read_text(encoding='utf-8'))
+          commit = manifest['source_commit']
+          packaged_ver = str(manifest.get('version', '')).strip()
+          pyproject = subprocess.check_output(['git', '-C', est, 'show', f'{commit}:pyproject.toml'], text=True)
+          git_ver = tomllib.loads(pyproject)['project']['version']
+          assert packaged_ver == git_ver, f'build-manifest.json version {packaged_ver!r} != pyproject.toml {git_ver!r}'
+          for plist_path in glob.glob(f"{gate}/*.app/Contents/Info.plist"):
+              info = plistlib.loads(pathlib.Path(plist_path).read_bytes())
+              assert info.get('CFBundleShortVersionString') == packaged_ver, (
+                  f'Info.plist CFBundleShortVersionString {info.get("CFBundleShortVersionString")!r} != {packaged_ver!r}'
+              )
+          (out / 'commit').write_text(commit + '\n', encoding='utf-8', newline='\n')
+          (out / 'packaged_version').write_text(packaged_ver + '\n', encoding='utf-8', newline='\n')
+          EOF
+          new="$(cat "$RUNNER_TEMP/verified/commit")"
+          packaged_ver="$(cat "$RUNNER_TEMP/verified/packaged_version")"
           echo ALL > "$RUNNER_TEMP/changed.txt"
           prev_tag="$(cat "$RUNNER_TEMP/prev_tag")"
           case "$RUNNER_OS" in Windows) platform=windows ;; macOS) platform=macos ;; *) platform=linux ;; esac
-          "$PYTHON" -I .github/check-e2e-record.py "$TARGET_VERSION" "$platform" "$RUNNER_TEMP/in/$INSTALLER" \
-            "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/estimator/e2e" --commit "$new" \
+          uv run -q --no-project --with pillow==13.0.0 --with cryptography==50.0.1 \
+            python -I .github/check-e2e-record.py "$TARGET_VERSION" "$platform" "$RUNNER_TEMP/in/$INSTALLER" \
+            "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/estimator/e2e" \
+            --policy .github/signing-policy.json --git-repo "$RUNNER_TEMP/estimator" \
+            --packaged-version "$packaged_ver" --commit "$new" \
             --previous-tag "$prev_tag" --require-previous-tag \
             --public-summary "$RUNNER_TEMP/verified/e2e-summary.md"
       - name: The Linux .tar.gz holds exactly this AppImage, executable
@@ -232,7 +295,7 @@ jobs:
           retention-days: 7
 
   create-rc-draft:
-    needs: [stage, verify]
+    needs: [stage, pin-evidence, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Deliberately NOT in environment: ship — zero access to RELEASES_DEPLOY_KEY or public releases.
@@ -240,6 +303,7 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      EVIDENCE_COMMIT: ${{ needs.pin-evidence.outputs.evidence_commit }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -250,7 +314,11 @@ jobs:
           set -euo pipefail
           legs=("$RUNNER_TEMP"/verified/prerelease-verified-*)
           commit="$(sort -u "$RUNNER_TEMP"/verified/prerelease-verified-*/commit)"
+          ev="$(sort -u "$RUNNER_TEMP"/verified/prerelease-verified-*/evidence_commit)"
+          pver="$(sort -u "$RUNNER_TEMP"/verified/prerelease-verified-*/packaged_version)"
           [ "${#legs[@]}" = 3 ] && [ "$(printf '%s\n' "$commit" | wc -l)" -eq 1 ] && [ -n "$commit" ] || { echo "::error::Check legs did not all verify one commit: $commit"; exit 1; }
+          [ "$ev" = "$EVIDENCE_COMMIT" ] || { echo "::error::Check legs disagreed on pinned evidence_commit ($ev vs $EVIDENCE_COMMIT)"; exit 1; }
+          [ "$pver" = "${TARGET_VERSION#v}" ] || { echo "::error::Packaged version $pver does not match $TARGET_VERSION"; exit 1; }
           latest_before="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
           public_count_before="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false)] | length')"
 
@@ -267,9 +335,10 @@ jobs:
             echo ""
             echo "**Private GitHub Draft only — never visible to customers, never Latest, never auto-update feed.**"
             echo "- Source build draft: \`$DRAFT_TAG\`"
-            echo "- Estimator commit: \`$commit\`"
+            echo "- Estimator commit: \`$commit\` (packaged version \`$pver\`)"
+            echo "- Pinned private E2E evidence revision: \`$EVIDENCE_COMMIT\`"
             echo "- Target public release: \`$TARGET_VERSION\`"
-            echo "- Private E2E proof & screenshots: \`Timothy-design77/Estimator\` -> \`e2e/$TARGET_VERSION/\`"
+            echo "- Private E2E proof & screenshots: \`Timothy-design77/Estimator\` -> \`e2e/$TARGET_VERSION/\` at \`$EVIDENCE_COMMIT\`"
             if [ -n "$TESTER_NOTES" ]; then
               echo ""
               echo "### What changed"
@@ -282,7 +351,7 @@ jobs:
             echo '```'
             echo ""
             echo "### Human-tester sign-off before Ship"
-            echo "After testing these exact installers, record \`e2e/$TARGET_VERSION/human-signoff.json\` in private \`Timothy-design77/Estimator\` bound to \`$RC_TAG\`, commit \`$commit\`, and all three installer SHA-256s above."
+            echo "After testing these exact installers, commit and Ed25519-sign \`e2e/$TARGET_VERSION/human-signoff.json\` + \`.sig\` in private \`Timothy-design77/Estimator\` bound to \`$RC_TAG\`, commit \`$commit\`, and all three installer SHA-256s above."
           } > "$RUNNER_TEMP/rc-notes.md"
 
           if existing="$(gh release view "$RC_TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
@@ -322,9 +391,10 @@ jobs:
           {
             echo "## Private RC draft ready: \`$RC_TAG\` (isDraft: true)"
             echo ""
-            echo "- **Visibility:** Private draft only (customers cannot see installers, tester details, or receipts)"
+            echo "- **Visibility:** Private draft only (customers cannot see installers, tester details, or intake paths)"
             echo "- **Public Latest:** unchanged (\`$latest_after\`)"
-            echo "- **Estimator commit:** \`$commit\`"
+            echo "- **Estimator commit:** \`$commit\` (packaged version \`$pver\`)"
+            echo "- **Pinned private evidence revision:** \`$EVIDENCE_COMMIT\`"
             echo ""
             echo "### Automated 3-OS E2E verification (public-safe summary)"
             for summary in "$RUNNER_TEMP"/verified/prerelease-verified-*/e2e-summary.md; do

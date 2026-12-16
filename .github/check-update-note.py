@@ -2,7 +2,9 @@
 
 Verifies before approval and again before publish:
 - Ed25519 signature over the exact raw latest.json bytes using signing-policy.json's update_public_key.
-- Positive integer sequence (> prior Latest sequence when provided; matching any stamped app/update-feed.json).
+- Positive integer sequence (> prior Latest sequence when provided).
+- Per-platform stamped app/update-feed.json REQUIRED for every platform named in latest.json (prevents
+  publishing an update that orphans installed users from future updates), matching url, public_key, and sequence.
 - Platform entries (windows required; mac/mac-x64 only when signing-policy.json mac == "required"; linux optional):
   exact Estimator commit, exact file byte count, exact SHA-256, and exact release download URL.
 - Optional rollout schedule (UTC ISO-8601 start_utc ending in Z, strictly increasing hours, non-decreasing 0..100%).
@@ -10,7 +12,8 @@ Verifies before approval and again before publish:
   uv run --no-project --with cryptography==50.0.1 python -I .github/check-update-note.py \
     --note latest.json --sig latest.json.sig --policy .github/signing-policy.json \
     --repo Timothy-design77/takeoffpal-releases --tag v5.3.0 --commit <40-hex> \
-    (--assets-dir <dir> | --assets-meta <json>) [--min-sequence N] [--stamped-feed <path> ...] [--summary <md>]
+    (--assets-dir <dir> | --assets-meta <json>) [--min-sequence N] \
+    --stamped-feed windows=<path> [--stamped-feed mac=<path>] [--stamped-feed linux=<path>] [--summary <md>]
 """
 from __future__ import annotations
 
@@ -52,6 +55,33 @@ def load_assets(assets_dir: Path | None, assets_meta: Path | None) -> dict[str, 
     return out
 
 
+def parse_stamped_feeds(specs: list[str]) -> tuple[dict[str, dict], list[str]]:
+    feeds: dict[str, dict] = {}
+    errors: list[str] = []
+    for spec in specs:
+        if '=' not in spec:
+            errors.append(f'stamped-feed must be PLATFORM=PATH, got {spec!r}')
+            continue
+        plat, raw_path = spec.split('=', 1)
+        if plat not in PLATFORM_FILES:
+            errors.append(f'stamped-feed platform {plat!r} is unknown')
+            continue
+        p = Path(raw_path)
+        if not p.is_file():
+            errors.append(f'stamped feed for {plat} is missing at {p}')
+            continue
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+        except Exception as exc:
+            errors.append(f'stamped feed for {plat} is unreadable JSON: {exc}')
+            continue
+        if not isinstance(data, dict):
+            errors.append(f'stamped feed for {plat} is not a JSON object')
+            continue
+        feeds[plat] = data
+    return feeds, errors
+
+
 def validate_note(
     note_bytes: bytes,
     sig_text: str,
@@ -62,7 +92,7 @@ def validate_note(
     assets: dict[str, dict],
     *,
     min_sequence: int | None = None,
-    stamped_feeds: list[dict] | None = None,
+    stamped_feeds: dict[str, dict] | None = None,
 ) -> tuple[list[str], dict | None]:
     errors: list[str] = []
     if not HEX40.fullmatch(expected_commit):
@@ -108,17 +138,7 @@ def validate_note(
         errors.append(f'latest.json sequence {seq} must be greater than prior Latest sequence {min_sequence}')
 
     expected_feed_url = f'https://github.com/{repo}/releases/latest/download/latest.json'
-    for idx, feed in enumerate(stamped_feeds or []):
-        if not isinstance(feed, dict):
-            errors.append(f'stamped feed #{idx + 1} is not a JSON object')
-            continue
-        if feed.get('public_key') != pub_b64.strip():
-            errors.append(f'stamped feed #{idx + 1} public_key differs from signing-policy.json update_public_key')
-        if feed.get('url') != expected_feed_url:
-            errors.append(f'stamped feed #{idx + 1} url {feed.get("url")!r} is not {expected_feed_url!r}')
-        if type(seq) is int and feed.get('sequence') != seq:
-            errors.append(f'stamped feed #{idx + 1} sequence {feed.get("sequence")!r} differs from latest.json sequence {seq}')
-
+    feeds = stamped_feeds or {}
     if 'windows' not in note:
         errors.append('latest.json must include a windows entry')
 
@@ -149,6 +169,22 @@ def validate_note(
         url = entry.get('url')
         if not isinstance(url, str) or url != expected_url:
             errors.append(f'latest.json {platform}.url is {url!r}, not {expected_url!r}')
+
+        # Every platform published in latest.json MUST ship a matching stamped app/update-feed.json,
+        # otherwise users who auto-update onto it lose their feed and never receive the next update.
+        feed = feeds.get(platform)
+        if not isinstance(feed, dict):
+            errors.append(
+                f'latest.json names {platform}, but the tested {platform} build has no stamped app/update-feed.json '
+                '(publishing an unstamped build would orphan updated users from future updates)'
+            )
+        else:
+            if feed.get('public_key') != pub_b64.strip():
+                errors.append(f'stamped {platform} app/update-feed.json public_key differs from signing-policy.json update_public_key')
+            if feed.get('url') != expected_feed_url:
+                errors.append(f'stamped {platform} app/update-feed.json url {feed.get("url")!r} is not {expected_feed_url!r}')
+            if type(seq) is int and feed.get('sequence') != seq:
+                errors.append(f'stamped {platform} app/update-feed.json sequence {feed.get("sequence")!r} differs from latest.json sequence {seq}')
 
     if 'rollout' in note:
         r = note['rollout']
@@ -185,11 +221,13 @@ def validate_note(
     return errors, note
 
 
-def write_summary(path: Path, note: dict) -> None:
+def write_summary(path: Path, note: dict, note_sha: str, sig_sha: str) -> None:
     platforms = [k for k in PLATFORM_FILES if k in note]
     rollout = note.get('rollout')
     lines = [
-        f'- **Update note (`latest.json`):** Ed25519 signature VERIFIED · sequence `{note["sequence"]}` · platforms: `{", ".join(platforms)}`',
+        f'- **Update note (`latest.json`):** Ed25519 signature VERIFIED · sequence `{note["sequence"]}` · platforms: `{", ".join(platforms)}` (matching per-platform feed stamps verified)',
+        f'  - `latest.json` SHA-256: `{note_sha}`',
+        f'  - `latest.json.sig` SHA-256: `{sig_sha}`',
     ]
     if isinstance(rollout, dict):
         stages = ', '.join(f'{s["percent"]}% @ +{s["hours"]}h' for s in rollout.get('stages', []))
@@ -210,15 +248,16 @@ def main(argv=None) -> int:
     source.add_argument('--assets-dir', type=Path)
     source.add_argument('--assets-meta', type=Path)
     parser.add_argument('--min-sequence', type=int, default=None)
-    parser.add_argument('--stamped-feed', type=Path, action='append', default=[])
+    parser.add_argument('--stamped-feed', action='append', default=[], help='PLATFORM=PATH to unpacked app/update-feed.json')
     parser.add_argument('--summary', type=Path, default=None)
     args = parser.parse_args(argv)
 
     note_bytes = args.note.read_bytes()
-    sig_text = args.sig.read_text(encoding='utf-8')
+    sig_bytes = args.sig.read_bytes()
+    sig_text = sig_bytes.decode('utf-8')
     policy = json.loads(args.policy.read_text(encoding='utf-8'))
     assets = load_assets(args.assets_dir, args.assets_meta)
-    stamped = [json.loads(p.read_text(encoding='utf-8')) for p in args.stamped_feed]
+    stamped, stamp_errors = parse_stamped_feeds(args.stamped_feed)
 
     errors, note = validate_note(
         note_bytes,
@@ -231,14 +270,20 @@ def main(argv=None) -> int:
         min_sequence=args.min_sequence,
         stamped_feeds=stamped,
     )
+    errors = stamp_errors + errors
     for err in errors:
         print(f'::error::Update note: {err}')
     if errors:
         return 1
     assert note is not None
     if args.summary is not None:
-        write_summary(args.summary, note)
-    print(f'Update note for {args.tag} (sequence {note["sequence"]}): Ed25519 signature and all tested file hashes/sizes verified')
+        write_summary(
+            args.summary,
+            note,
+            hashlib.sha256(note_bytes).hexdigest(),
+            hashlib.sha256(sig_bytes).hexdigest(),
+        )
+    print(f'Update note for {args.tag} (sequence {note["sequence"]}): Ed25519 signature, matching feed stamps, and all tested file hashes/sizes verified')
     return 0
 
 

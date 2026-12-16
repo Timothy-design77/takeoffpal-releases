@@ -1,11 +1,12 @@
 name: Install test
 # INSTALL-TEST.md on fresh GitHub-hosted Windows, Linux and Mac users: each installer from the public link (or, to try
 # a private draft before approval, staged from that draft by tag).
-# Airgap:
+# Airgap & privacy:
 # - `stage` (ubuntu-latest, contents: write, zero installer or Estimator code) downloads the installers, hashes them,
 #   and encrypts them to HANDOFF_PUBLIC_KEY so private draft installers are never exposed in public workflow artifacts.
-# - `install` (3 OSes, contents: read) decrypts in a dedicated HANDOFF_KEY-only step and runs the installers with zero
-#   release-creation or write permissions.
+# - `install` (3 OSes, contents: read) decrypts in a dedicated HANDOFF_KEY-only step, runs the installers and shared
+#   app-launcher check with zero release-creation permission, and encrypts proof logs/screenshots to HANDOFF_PUBLIC_KEY
+#   before uploading so signed-in external users cannot download plaintext screenshots or failure logs.
 on:
   workflow_dispatch:
     inputs:
@@ -154,7 +155,6 @@ jobs:
         if: runner.os == 'macOS'
         with:
           python-version: '3.12'
-      # The step Ship runs (ship.yml): installed as an estimator installs it, then driven through its own window.
       - name: Install, open in its own window, save and reopen
         if: runner.os != 'Windows' && inputs.expect == 'open'
         env:
@@ -176,65 +176,45 @@ jobs:
             python -m pip install -q pyobjc-framework-ApplicationServices==11.1 pyobjc-framework-Quartz==11.1
             python mac.py "$RUNNER_TEMP/proof"
           fi
-      # Release check: installed from the staged download, the app is found by name in the system's app launcher (with
-      # its icon) and opens from there.
       - name: Found by name in the app launcher and opens
         if: runner.os == 'Windows' || inputs.expect == 'open'
-        shell: bash
+        run: bash .github/check-launcher.sh
+      - name: Encrypt preflight proof screenshots and logs before artifact upload
+        if: always()
+        env:
+          HANDOFF_PUBLIC_KEY: |
+            -----BEGIN PUBLIC KEY-----
+            MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEA0PqK1QX3ROdNYM1If1MI
+            95j8bNyR1ytSVsMU6jNgGxq9xsRYg1hENK52J0XS5qw9CCR25dXBicRivgh5UZkN
+            gL7xqxO+TQZUuf7jIRvaOHEI1wOwyWZZw1M28AQGL14Jc1JXWtCrs8G42gCwqiiU
+            A4af3WXsbyTbtDbUH/j50y9L7YvD3Yd2ipNiyg4W/FKbyDeAnuJpMGz8u7pLoB4K
+            x6HjK93KGbtvWfeSlMSJcN2TW/I412CWuzlbn9bPhrAkWOIaqRF2Wm2HCAeuC7Y0
+            fIOnj12EVuPXMiGNEXKpbM6dOciUcZ9lOntqy25rMdGzOWWUy5XoQnZ9mriJ7qwP
+            9f9C7Cs4SLrHbhH0cWzg2a7wtOxFeey85yzuXbzoVxG+miECfycP+nhVBgIp4oos
+            Ca+yktFegjksJrcSY5ebn4bNBWjK6jilrforzwDLBeteFG2pQVcA22rJOaD7ou2+
+            QsPEjc+x4LUXaK2Kn6sHHMOKz5q6dWwAEadGnJpDUZvdrTWZr05sMajvcofZVSBF
+            DH/wiBwpWwZ2gHJtqxbW5HHMFUPo/gxWG0BUIs928gPFPdLpQFU7xs8zubEUUPR0
+            zsrmFMfYEIZRKKg8k2v+0z8ZUNsWDhUtFOJ4/dCUg7sqnjX84SnI1cHggWFPrQdn
+            SFOck5pfpwpdgfN81Id39DMCAwEAAQ==
+            -----END PUBLIC KEY-----
         run: |
-          set -eux
-          mkdir -p "$RUNNER_TEMP/proof"
-          started() { for _ in $(seq 1 60); do [ -s "$1" ] && return 0; sleep 2; done; return 1; }
-          case "$RUNNER_OS" in
-          Linux)
-            app="$HOME/Applications/TakeoffPal-Linux-x86_64.AppImage"; mkdir -p "$(dirname "$app")"
-            cp "$RUNNER_TEMP/in/$INSTALLER" "$app"; chmod 755 "$app"  # back where the entry's link points
-            entry="$HOME/.local/share/applications/takeoffpal.desktop"
-            cat "$entry"; grep -qx 'Name=Takeoff Pal' "$entry"; grep -qx 'Icon=takeoffpal' "$entry"
-            test -s "$HOME/.local/share/icons/hicolor/scalable/apps/takeoffpal.svg"
-            sudo apt-get install -y -qq libglib2.0-bin > /dev/null
-            export DISPLAY=:99
-            shown() { xdotool search --onlyvisible --name 'Takeoff Pal' getwindowname %@ | LC_ALL=C grep -x 'Takeoff Pal[^ -~]*'; }
-            if shown; then echo "::error::a Takeoff Pal window is left from the step above"; exit 1; fi
-            gio launch "$entry"
-            for _ in $(seq 1 90); do shown && break; sleep 2; done
-            shown  # opened from its launcher entry: its own window shows
-            pkill -f TakeoffPal || true; cp "$entry" "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
-          macOS)
-            hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/m" "$RUNNER_TEMP/in/$INSTALLER"
-            app=$(find "$RUNNER_TEMP/m" -maxdepth 1 -name '*.app' | head -n 1)
-            ditto "$app" "/Applications/$(basename "$app")"; hdiutil detach "$RUNNER_TEMP/m"
-            app="/Applications/$(basename "$app")"
-            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
-            found=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.fullPathForApplication("Takeoff Pal").js')
-            test "$found" = "$app"
-            icon=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")
-            test -s "$app/Contents/Resources/${icon%.icns}.icns"
-            open -a "Takeoff Pal" --args --no-browser --port 0 --session-file "$RUNNER_TEMP/opened.json"
-            started "$RUNNER_TEMP/opened.json"; pkill -f "$app" || true
-            echo "$found" > "$RUNNER_TEMP/proof/launcher-entry.txt" ;;
-          Windows)
-            # shellcheck disable=SC2016 # PowerShell variables inside bash single quotes are intentional
-            pwsh -NoProfile -Command '
-              $ErrorActionPreference = "Stop"
-              $links = @((Join-Path ([Environment]::GetFolderPath("Programs")) "Takeoff Pal.lnk"), (Join-Path ([Environment]::GetFolderPath("DesktopDirectory")) "Takeoff Pal.lnk"))
-              foreach ($link in $links) { if (-not (Test-Path $link)) { throw "missing $link" } }
-              $root = Join-Path $env:LOCALAPPDATA "Programs\Estimator\versions"
-              Start-Process $links[0]
-              $app = $null; foreach ($i in 1..60) { $app = Get-Process pythonw -EA SilentlyContinue | Where-Object { $_.Path -like "$root*" }; if ($app) { break }; Start-Sleep 2 }
-              if (-not $app) { throw "the Start menu shortcut did not open Takeoff Pal" }
-              $links | Out-File (Join-Path $env:RUNNER_TEMP "proof\launcher-entry.txt"); $app | Stop-Process -Force' ;;
-          esac
-          echo "PASS: found by name in the app launcher and opens"
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/proof" ] && [ -n "$(ls -A "$RUNNER_TEMP/proof" 2>/dev/null || true)" ]; then
+            mkdir -p "$RUNNER_TEMP/proof-handoff"
+            tar -C "$RUNNER_TEMP/proof" -czf "$RUNNER_TEMP/proof.tar.gz" .
+            printf '%s\n' "$HANDOFF_PUBLIC_KEY" > "$RUNNER_TEMP/proof-handoff.pem"
+            openssl rand -hex 32 | tr -d '\r\n' > "$RUNNER_TEMP/proof-key"
+            openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/proof-handoff.pem" -pkeyopt rsa_padding_mode:oaep \
+              -in "$RUNNER_TEMP/proof-key" -out "$RUNNER_TEMP/proof-handoff/key"
+            openssl enc -aes-256-cbc -pbkdf2 -pass "file:$RUNNER_TEMP/proof-key" \
+              -in "$RUNNER_TEMP/proof.tar.gz" -out "$RUNNER_TEMP/proof-handoff/proof.tar.gz.enc"
+            rm -rf "$RUNNER_TEMP/proof" "$RUNNER_TEMP/proof.tar.gz" "$RUNNER_TEMP/proof-key" "$RUNNER_TEMP/proof-handoff.pem"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: proof-${{ matrix.os }}
-          path: |
-            ${{ runner.temp }}/proof/*.jpg
-            ${{ runner.temp }}/proof/*.md
-            ${{ runner.temp }}/proof/*.log
-            ${{ runner.temp }}/proof/*.json
-            ${{ runner.temp }}/proof/*.txt
-            ${{ runner.temp }}/proof/logs/
+          name: proof-encrypted-${{ matrix.os }}
+          path: ${{ runner.temp }}/proof-handoff
+          if-no-files-found: ignore
           retention-days: 7
+          compression-level: 0
