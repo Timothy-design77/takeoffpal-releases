@@ -138,6 +138,70 @@ jobs:
               $links | Out-File (Join-Path $env:RUNNER_TEMP "proof\launcher-entry.txt"); $app | Stop-Process -Force' ;;
           esac
           echo "PASS: found by name in the app launcher and opens"
+      - name: Write Windows proof manifest
+        if: runner.os == 'Windows' && inputs.expect == 'open'
+        shell: pwsh
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+          INSTALLER: ${{ matrix.installer }}
+          TAG: ${{ inputs.tag }}
+          TAKEOFFPAL_EXPECT: ${{ inputs.expect }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP "in\$env:INSTALLER"
+          if (-not (Test-Path $setup)) { throw "missing installer $setup" }
+          $sha256 = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $versionsDir = Join-Path $env:LOCALAPPDATA 'Programs\Estimator\versions'
+          $versions = @(Get-ChildItem $versionsDir -Directory -EA Stop | Where-Object Name -match '^[0-9a-f]{40}        if: always()
+        with:
+          name: proof-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/proof/*.jpg
+            ${{ runner.temp }}/proof/*.md
+            ${{ runner.temp }}/proof/*.log
+            ${{ runner.temp }}/proof/*.json
+            ${{ runner.temp }}/proof/*.txt
+            ${{ runner.temp }}/proof/logs/
+          retention-days: 7
+)
+          if ($versions.Count -ne 1) {
+            throw "expected exactly 1 installed 40-char commit dir in $versionsDir, found $($versions.Count)"
+          }
+          $installedCommit = $versions[0].Name.ToLowerInvariant()
+          $tag = if ($env:TAG) { $env:TAG.Trim() } else { '' }
+          if ($tag -match '^build-([0-9a-f]{8})        if: always()
+        with:
+          name: proof-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/proof/*.jpg
+            ${{ runner.temp }}/proof/*.md
+            ${{ runner.temp }}/proof/*.log
+            ${{ runner.temp }}/proof/*.json
+            ${{ runner.temp }}/proof/*.txt
+            ${{ runner.temp }}/proof/logs/
+          retention-days: 7
+ -and -not $installedCommit.StartsWith($Matches[1])) {
+            throw "release tag $tag does not match installed commit $installedCommit"
+          }
+          $proofDir = Join-Path $env:RUNNER_TEMP 'proof'
+          $null = New-Item -ItemType Directory -Force $proofDir
+          $manifest = [ordered]@{
+            schema           = 'takeoffpal.windows-install-proof.v1'
+            repository       = $env:GITHUB_REPOSITORY
+            run_id           = [string]$env:GITHUB_RUN_ID
+            run_attempt      = [string]$env:GITHUB_RUN_ATTEMPT
+            os               = 'windows-latest'
+            installer        = $env:INSTALLER
+            installer_sha256 = $sha256
+            tag              = $tag
+            expect           = $env:TAKEOFFPAL_EXPECT
+            installed_commit = $installedCommit
+          }
+          $out = Join-Path $proofDir 'windows-proof-manifest.json'
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $out -Encoding utf8
+          Write-Host "Wrote Windows proof manifest for commit $installedCommit (sha256=$sha256)"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
