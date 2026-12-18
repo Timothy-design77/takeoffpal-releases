@@ -1,0 +1,241 @@
+"""Cut check CLI tests. Only local Git fixtures and a stub model, never a live model or release."""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parents[1]
+CHECK = HERE / 'check_cut_check.py'
+GENERATE = HERE / 'cut_check.py'
+TAG = 'v5.2.2'
+NEW = 'a' * 40
+OLD = 'b' * 40
+MODEL = 'gemini-4-neon-xhigh'
+
+
+def idea(item, verdict='clearly_obsolete'):
+    return dict(item=item, where='Tools menu', reason='Replaced by Quick Tools', verdict=verdict)
+
+
+class Records(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.folder = self.root / 'cut-check' / TAG
+        self.record = self.folder / 'cut-check.json'
+        self.markdown = self.folder / 'cut-check.md'
+
+    def write_record(self, **changes):
+        self.folder.mkdir(parents=True, exist_ok=True)
+        report = dict(schema_version=1, tag=TAG, candidate_commit=NEW, previous_commit=OLD,
+                      model=MODEL, model_mode='neon', generated_at='2026-12-18T18:00:00Z',
+                      protected_list_found=False, protected_features=['pop-out side panels for dual monitors',
+                                                                     'selected model name in chat'],
+                      proposals_only=True, statement='This check proposes cuts only and removes nothing.',
+                      proposals=[], unclear_for_tim=[])
+        report.update(changes)
+        self.record.write_text(json.dumps(report))
+        self.markdown.write_text('# Front-end cut check\n')
+
+    def check(self, expected, candidate=NEW):
+        result = subprocess.run([sys.executable, '-IB', CHECK, TAG, candidate, 'cut-check'],
+                                cwd=self.root, capture_output=True, text=True,
+                                env=dict(os.environ, RUNNER_TEMP=str(self.root)))
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        if expected:
+            self.assertIn('::error::', result.stdout)
+        return result.stdout
+
+
+class Checker(Records):
+    def test_missing_blocks(self):
+        self.check(1)
+
+    def test_valid_passes(self):
+        self.write_record()
+        self.check(0)
+
+    def test_previous_latest_when_known(self):
+        self.write_record()
+        (self.root / 'prev').write_text(OLD + '\n')
+        self.check(0)
+        (self.root / 'prev').write_text('f' * 40 + '\n')
+        self.check(1)
+
+    def test_wrong_release_or_metadata_blocks(self):
+        for field, value in [('tag', 'v5.2.1'), ('candidate_commit', OLD), ('previous_commit', 'main'),
+                             ('schema_version', True), ('model', 'other'), ('model_mode', 'test'),
+                             ('generated_at', 'later'), ('protected_list_found', 0), ('proposals_only', 1),
+                             ('statement', ''), ('proposals', None), ('unclear_for_tim', ['hidden'])]:
+            with self.subTest(field=field):
+                self.write_record(**{field: value})
+                self.check(1)
+
+    def test_bad_json_or_missing_or_empty_markdown_blocks(self):
+        self.write_record()
+        self.record.write_text('{')
+        self.check(1)
+        self.write_record()
+        self.markdown.unlink()
+        self.check(1)
+        self.markdown.write_text(' \n')
+        self.check(1)
+
+    def test_removal_and_stripped_protection_block(self):
+        proposal = dict(idea('Old tools'), protected=False, needs_tim_yes=False, action='proposal_only')
+        for change in [dict(action='remove'), dict(action='applied'), dict(action=None),
+                       dict(item='Pop-out side panels'), dict(protected=True), dict(verdict='skip')]:
+            with self.subTest(change=change):
+                self.write_record(proposals=[{**proposal, **change}])
+                self.check(1)
+
+    def test_unclear_printed_and_passes(self):
+        proposal = dict(idea('Legacy shortcut', 'unclear'), protected=False, needs_tim_yes=False,
+                        action='proposal_only')
+        self.write_record(proposals=[proposal], unclear_for_tim=[proposal['item']])
+        out = self.check(0)
+        self.assertIn('Tim', out)
+        self.assertIn('Legacy shortcut', out)
+        self.write_record(proposals=[proposal])
+        self.check(1)
+
+
+class Generator(Records):
+    def setUp(self):
+        super().setUp()
+        self.est = self.root / 'estimator'
+        self.est.mkdir()
+        self.git('init', '-q')
+        self.save('frontend/old.ts', 'old button')
+        self.save('frontend/keep.ts', 'unchanged')
+        self.old = self.commit()
+        self.git('mv', 'frontend/old.ts', 'outside.ts')
+        self.save('frontend/new.ts', 'new button')
+        self.save('site/terms/index.html', 'customer terms')
+        self.save('src/estimator/application/page.py', 'launch page')
+        self.save('src/estimator/costing/data.py', 'unrelated')
+        self.new = self.commit()
+        self.stub = self.root / 'model.py'
+        self.capture = self.root / 'input'
+        gh = self.root / 'gh'
+        gh.write_text('#!/bin/sh\ntouch "$GH_CALLED"\nexit 99\n')
+        gh.chmod(0o700)
+
+    def git(self, *args):
+        return subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', *args],
+                              cwd=self.est, capture_output=True, text=True, check=True).stdout.strip()
+
+    def save(self, name, content):
+        path = self.est / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    def commit(self):
+        self.git('add', '.')
+        self.git('commit', '-qm', 'fixture')
+        return self.git('rev-parse', 'HEAD')
+
+    def generate(self, output, status=0):
+        self.stub.write_text(f"""from pathlib import Path
+assert Path.cwd().stat().st_mode & 0o077 == 0
+Path({str(self.capture)!r}).write_bytes(Path('changes.diff').read_bytes())
+print({output!r})
+raise SystemExit({status})
+""")
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                   GH_CALLED=str(self.root / 'called'), CUT_CHECK_MODEL_CMD=shlex.join([sys.executable, str(self.stub)]))
+        return subprocess.run([sys.executable, '-IB', GENERATE, TAG, self.est, self.new, self.old],
+                              cwd=self.root, env=env, capture_output=True, text=True)
+
+    def test_candidate_diff_inventory_protected_items_and_no_writes_to_estimator(self):
+        self.save('.github/protected-features.json', json.dumps({'features': [{'name': 'Pinned plans'}]}))
+        self.new = self.commit()
+        self.save('.github/protected-features.json', 'uncommitted')
+        self.save('frontend/new.ts', 'not shipped')
+        before = self.git('diff')
+        proposals = [idea('Pop-out side panels'), idea('Selected model name in chat'),
+                     idea('Pinned plans toggle'), idea('Old shortcut', 'unclear')]
+        result = self.generate(json.dumps(dict(proposals=proposals)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(self.record.read_text())
+        self.assertEqual((data['tag'], data['previous_commit'], data['candidate_commit']), (TAG, self.old, self.new))
+        self.assertTrue(data['protected_list_found'])
+        self.assertTrue(data['proposals_only'])
+        self.assertEqual(data['model_mode'], 'test')
+        self.assertEqual(data['unclear_for_tim'], ['Old shortcut'])
+        self.assertEqual(len(data['proposals']), 4)
+        for index, p in enumerate(data['proposals']):
+            self.assertEqual(p['action'], 'proposal_only')
+            self.assertIs(p['protected'], index < 3)
+            self.assertIs(p['needs_tim_yes'], index < 3)
+        md = self.markdown.read_text()
+        self.assertIn('Old shortcut', md)
+        self.assertIn('Unclear for Tim', md)
+        self.assertIn('Pinned plans', md)
+        source = self.capture.read_text()
+        for part in ['frontend/keep.ts', '-old button', '+new button', '+customer terms', '+launch page', 'Pinned plans']:
+            self.assertIn(part, source)
+        for part in ['not shipped', 'uncommitted', 'unrelated', 'outside.ts']:
+            self.assertNotIn(part, source)
+        self.assertEqual(before, self.git('diff'))
+        self.assertFalse((self.root / 'called').exists())
+        self.assertNotIn('pr create', GENERATE.read_text().lower())
+        self.check(1, self.new)  # stubs cannot supply release evidence
+        data['model_mode'] = 'neon'
+        data['model'] = MODEL
+        self.record.write_text(json.dumps(data))
+        self.assertIn('Old shortcut', self.check(0, self.new))
+
+    def test_no_ui_changes_still_reviewed_with_built_in_protection(self):
+        self.old = self.new
+        self.save('README.md', 'docs')
+        self.new = self.commit()
+        result = self.generate(json.dumps(dict(proposals=[idea('Popout panels'), idea('Chat model label')])))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(self.record.read_text())
+        self.assertFalse(data['protected_list_found'])
+        self.assertIn('pop-out side panels', self.capture.read_text())
+        self.assertIn('selected model name in chat', self.capture.read_text())
+        self.assertNotIn('diff --git', self.capture.read_text())
+        self.assertEqual([p['needs_tim_yes'] for p in data['proposals']], [True, True])
+
+    def test_all_lists_aliases_and_escaped_markdown(self):
+        self.save('protected-features.json', json.dumps(['Snapping']))
+        self.save('frontend/protected-features.json', json.dumps({
+            'protected_features': [{'id': 'saved-plans', 'aliases': ['Keep plans']}]}))
+        self.new = self.commit()
+        result = self.generate(json.dumps(dict(proposals=[
+            idea('Snapping'), idea('Saved plans'), idea('Keep plans'), idea('![fake](url)', 'unclear')])))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(self.record.read_text())
+        self.assertEqual([p['protected'] for p in data['proposals']], [True, True, True, False])
+        self.assertNotIn('![fake](url)', self.markdown.read_text())
+
+    def test_model_error_or_invalid_output_leaves_no_report(self):
+        for output, status in [('{"proposals":[]}', 4), ('bad', 0), ('{"proposals":[],"proposals":[]}', 0),
+                               ('{}', 0), ('{"proposals":[{}]}', 0), ('{"proposals":[]} trailing', 0),
+                               (json.dumps(dict(proposals=[idea('x', 'remove')])), 0),
+                               (json.dumps(dict(proposals=[dict(idea('x'), action='remove')])), 0)]:
+            with self.subTest(output=output):
+                result = self.generate(output, status)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(self.folder.exists())
+
+    def test_bad_protected_list_or_missing_commit_fails_closed(self):
+        self.save('protected-features.json', 'malformed')
+        self.new = self.commit()
+        for candidate in (self.new, 'd' * 40):
+            self.new = candidate
+            result = self.generate('{"proposals":[]}')
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(self.folder.exists())
+            self.assertFalse(self.capture.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

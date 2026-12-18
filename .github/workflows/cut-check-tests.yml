@@ -1,0 +1,16 @@
+name: Front-end cut check tests
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test cut check with a local stub model
+        run: python3 -IB -m unittest discover -s .github/tests -p 'test_cut_check.py'
