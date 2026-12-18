@@ -18,6 +18,12 @@ on:
       release_id: {type: number, required: true}
       assets_digest: {type: string, required: true}
       latest_id: {type: number, required: true}
+    secrets:
+      TAKEOFFPAL_BETA_KEY: {required: true}
+      # Environment secrets, declared for actionlint. Auto publish never passes these.
+      ESTIMATOR_DEPLOY_KEY: {required: false}
+      ESTIMATOR_GATE_APP_KEY: {required: false}
+      RELEASES_DEPLOY_KEY: {required: false}
   workflow_dispatch:
     inputs:
       tag:
@@ -27,7 +33,8 @@ on:
 permissions:
   contents: read
 
-concurrency: ship
+# The calling job already holds ship through verification. Only direct runs acquire it here.
+concurrency: ${{ inputs.release_id && github.run_id || 'ship' }}
 
 env:  # GH_TOKEN only where nothing from the draft has run yet: the draft's installer never sees a write token
   TAG: ${{ inputs.tag }}
@@ -36,8 +43,8 @@ jobs:
   check:
     # Reusable workflows inherit the caller's event, including Auto publish's manual dispatch.
     if: >-
-      (github.event_name == 'workflow_dispatch' &&
-       github.workflow_ref == format('Timothy-design77/takeoffpal-releases/.github/workflows/ship.yml@{0}', github.ref)) ||
+      (github.event_name == 'workflow_dispatch' && !inputs.release_id &&
+       github.workflow_ref == format('{0}/.github/workflows/ship.yml@{1}', github.repository, github.ref)) ||
       (github.workflow_ref == 'Timothy-design77/takeoffpal-releases/.github/workflows/auto-publish.yml@refs/heads/main' &&
        github.ref == 'refs/heads/main' && github.run_attempt == '1')
     strategy:
@@ -58,6 +65,22 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Verify the defining workflow and caller (case sensitive)
+        env:
+          # actionlint 1.7.12 predates the job workflow identity fields.
+          JOB_REF: ${{ fromJSON(toJSON(job)).workflow_ref }}
+          JOB_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          ship="$GITHUB_REPOSITORY/.github/workflows/ship.yml"
+          [[ -n "$JOB_SHA" && "$JOB_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
+          if [ -z "$RELEASE_ID" ]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$JOB_REF" == "$GITHUB_WORKFLOW_REF" && "$JOB_REF" == "$ship@$GITHUB_REF" ]]
+          else
+            [[ "$GITHUB_WORKFLOW_REF" == Timothy-design77/takeoffpal-releases/.github/workflows/auto-publish.yml@refs/heads/main ]]
+            [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 && "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+            [[ "$JOB_REF" == "$ship@$GITHUB_REF" || "$JOB_REF" == "$ship@$JOB_SHA" ]]
+          fi
       - name: Only a draft given its public tag (v5.x.y); renaming it needs write access, which Estimator's build token lacks
         run: |
           echo "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Give the draft its public tag (v5.x.y) first, not: $TAG"; exit 1; }
@@ -214,6 +237,7 @@ jobs:
 
   gate:
     needs: check
+    timeout-minutes: 10
     if: github.workflow_ref == 'Timothy-design77/takeoffpal-releases/.github/workflows/auto-publish.yml@refs/heads/main'
     outputs: {at: "${{ steps.gate.outputs.at }}"}
     runs-on: ubuntu-latest
@@ -244,11 +268,10 @@ jobs:
     needs: [check, gate]
     if: >-
       !cancelled() && needs.check.result == 'success' &&
-      (needs.gate.result == 'success' || (needs.gate.result == 'skipped' &&
-       github.workflow_ref == format('Timothy-design77/takeoffpal-releases/.github/workflows/ship.yml@{0}', github.ref)))
-    concurrency: {group: ship-publish, cancel-in-progress: false}
+      ((inputs.release_id && github.run_attempt == '1' && needs.gate.result == 'success') ||
+       (!inputs.release_id && github.event_name == 'workflow_dispatch' && needs.gate.result == 'skipped'))
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.release_id && 25 || 10 }}
     environment: ship
     permissions:
       contents: write
@@ -272,6 +295,7 @@ jobs:
           cd "$RUNNER_TEMP/again"
           cat "$RUNNER_TEMP"/verified/verified-*/sha256 | sha256sum --strict -c || { echo "::error::The draft changed after the check job verified it"; exit 1; }
       - name: Check automatic release pins before tagging
+        id: pre
         if: needs.gate.result == 'success'
         env:
           GATE_AT: ${{ needs.gate.outputs.at }}
@@ -281,7 +305,7 @@ jobs:
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
           GATE: ${{ needs.gate.result }}
-          RELEASE_ID: ${{ inputs.release_id }}
+          SNAPSHOT: ${{ steps.pre.outputs.snapshot }}
         run: |
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
           installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
@@ -316,7 +340,8 @@ jobs:
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
           if [ "$GATE" = success ]; then
-            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -F prerelease=false -f make_latest=true
+            unset DEPLOY_KEY
+            python3 -I .github/auto_publish.py publish
           else
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
           fi

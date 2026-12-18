@@ -55,12 +55,25 @@ def ci_problems(merge, head, verify_fallback):
     return errors
 
 def reviews(comments, head):
-    events = sorted((c.get('submitted_at') or c.get('created_at') or '', c.get('body') or '')
-                    for c in comments if c.get('state') != 'DISMISSED'
-                    and (c.get('user') or {}).get('login') in TRUSTED)
+    events = []
+    for c in comments:
+        if c.get('state') == 'DISMISSED' or (c.get('user') or {}).get('login') not in TRUSTED:
+            continue
+        if c.get('state') == 'CHANGES_REQUESTED':
+            return ['Unresolved change request']
+        when = max(c.get(k) or '' for k in ('submitted_at', 'created_at', 'updated_at'))
+        events.append((when, c.get('body') or ''))
     latest = {}
-    for i, (when, body) in enumerate(events):
+    for i, (when, body) in enumerate(sorted(events)):
+        fence = None
         for j, line in enumerate(body.splitlines()):
+            if fence:
+                if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+                    fence = None
+                continue
+            if marker := re.match(r'\s*(`{3,}|~{3,})', line):
+                fence = marker[1]
+                continue
             m = re.fullmatch(r'\s*(.+?)\s+on\s+([0-9a-f]{40})\s*:\s*VERDICT:\s*([A-Z_]+)\s*', line)
             if not m or m[2] != head:
                 continue

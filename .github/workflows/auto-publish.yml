@@ -10,6 +10,7 @@ concurrency: {group: auto-publish, cancel-in-progress: false}
 
 jobs:
   find:
+    timeout-minutes: 10
     if: github.repository == 'Timothy-design77/takeoffpal-releases' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
     runs-on: ubuntu-latest
     permissions: {contents: write, statuses: read, actions: read, pull-requests: read}
@@ -22,6 +23,7 @@ jobs:
         run: python3 -I .github/auto_publish.py find
 
   gate:
+    timeout-minutes: 10
     needs: find
     if: needs.find.outputs.snapshot != ''
     runs-on: ubuntu-latest
@@ -48,6 +50,7 @@ jobs:
         run: python3 -I .github/estimator_gate.py --decide
 
   reserve:
+    timeout-minutes: 5
     needs: [find, gate]
     runs-on: ubuntu-latest
     permissions: {contents: write, statuses: write, actions: read}
@@ -64,27 +67,14 @@ jobs:
   ship:
     needs: [find, reserve]
     if: needs.reserve.outputs.ok == 'true'
+    concurrency: ship
     permissions: {contents: write}
     uses: ./.github/workflows/ship.yml
-    secrets: inherit
+    secrets:
+      TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
     with:
       tag: ${{ fromJSON(needs.find.outputs.snapshot).pins.tag }}
       commit: ${{ fromJSON(needs.find.outputs.snapshot).pins.commit }}
       release_id: ${{ fromJSON(needs.find.outputs.snapshot).pins.release_id }}
       assets_digest: ${{ fromJSON(needs.find.outputs.snapshot).pins.assets_digest }}
       latest_id: ${{ fromJSON(needs.find.outputs.snapshot).pins.latest_id }}
-
-  verify:
-    needs: [find, reserve, ship]
-    if: always() && needs.reserve.outputs.ok == 'true'
-    concurrency: {group: ship-publish, cancel-in-progress: false}
-    runs-on: ubuntu-latest
-    permissions: {contents: write}
-    steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          SNAPSHOT: ${{ needs.find.outputs.snapshot }}
-          SHIP_RESULT: ${{ needs.ship.result }}
-        run: python3 -I .github/auto_publish.py verify_or_rollback

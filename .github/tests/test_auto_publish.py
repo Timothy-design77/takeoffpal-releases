@@ -1,9 +1,10 @@
-"""Local release rehearsals. Only git runs for real, in temporary repositories."""
+"""Local release rehearsals with temporary git repositories and stubbed network calls."""
 import contextlib
 import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -115,12 +116,13 @@ class Evidence(Sandbox):
         self.api.side_effect = answers.__getitem__
         self.assertEqual(a.records(TAG, self.installers), ['macos'])
         self.assertEqual(self.api.call_count, 3)
-        for field, key, bad in [(signature, 'verified', False), (signature, 'reason', 'invalid'),
+        for field, key, bad in [(commit, 'author', None), (commit, 'committer', None), (pr, 'merged_by', None),
+                                (signature, 'verified', False), (signature, 'reason', 'invalid'),
                                 (pr, 'merged_at', None), (pr['user'], 'login', 'other'),
                                 (pr['merged_by'], 'login', 'other'), (pr['base'], 'ref', 'other'),
                                 (answers, f'commits/{sha}/pulls', [{}, {}])]:
-            with patch.dict(field, {key: bad}), self.assertRaises(a.Blocked):
-                a.records(TAG, self.installers)
+            with self.subTest(field=key), patch.dict(field, {key: bad}):
+                self.red(a.records, TAG, self.installers)
         (self.folder / 'macos-install.png').write_text('swap')
         self.git('commit', '-qam', 'new screenshot')
         answers['commits/' + self.git('rev-parse', 'HEAD')] = dict(commit=dict(verification=dict(verified=False)))
@@ -152,11 +154,13 @@ class Release(Sandbox):
 
     def test_highest_unique_and_floor(self):
         old = release('v5.2.0', 1, False)
-        rows = [release(x) for x in ['v5.2.1', 'build-deadbeef', 'v5.3.0-rc', 'v05.2.3']]
+        rows = [release(x) for x in [None, 'v5.2.1', 'build-deadbeef', 'v5.3.0-rc', 'v05.2.3']]
         self.assertIsNone(a.candidate(rows + [release() | dict(prerelease=True)], old))
         self.assertIsNone(a.candidate([release()], release('v6.0.0', 3, False)))
         self.assertEqual(a.candidate([release('v5.10.1'), release()], old)['tag_name'], 'v5.10.1')
         self.assertRaises(a.Blocked, a.candidate, [release(), release(draft=False)], old)
+        with patch.dict(self.old, tag_name=None):
+            self.assertIn('immutable production release', self.red(a.find))
 
     def test_exact_assets_and_build_source(self):
         for bad in [dict(size=0), dict(state='new'), dict(digest=None), dict(name='extra')]:
@@ -197,8 +201,10 @@ class Release(Sandbox):
         self.assertIn('ok=true', Path('outputs').read_text())
         self.assertEqual(self.statuses[0]['description'], 'run 123')
         self.assertRegex(self.statuses[0]['context'], '^ship/attempt/[0-9a-f]{64}$')
-        self.assertIsNone(a.find())
-        self.assertRaises(a.Blocked, a.reserve, s)
+        for args in [(a.find,), (a.reserve, s)]:
+            with self.subTest(command=args[0].__name__):
+                self.assertRegex(self.red(*args), r'v5\.2\.2.*2.*Run workflow')
+        self.assertEqual(len(self.statuses), 2)
         with patch.dict(os.environ, GITHUB_EVENT_NAME='workflow_dispatch'):
             a.reserve(a.find())
         for change in [dict(body='Estimator ' + HEAD), dict(assets=[asset(n) | dict(size=100) for n in FILES])]:
@@ -231,6 +237,8 @@ class Release(Sandbox):
             (leg / 'commit').write_text(SHA + '\n')
         with patch('time.time', return_value=1000), patch.dict(os.environ, GATE_AT='880'):
             a.pre_publish(pins)
+            self.assertEqual(json.loads(Path('outputs').read_text().removeprefix('snapshot=')),
+                             dict(pins=pins, previous=a.public(self.old)))
             for env in [dict(GITHUB_RUN_ATTEMPT='2'), dict(GATE_AT='879'), dict(GATE_AT='1001')]:
                 with patch.dict(os.environ, env), self.assertRaises(a.Blocked):
                     a.pre_publish(pins)
@@ -255,8 +263,10 @@ class Release(Sandbox):
 class Delivery(Sandbox):
     def setUp(self):
         super().setUp()
-        self.old, self.latest = release('v5.2.1', 1, False), release(draft=False)
-        self.s = dict(pins=a.pins(release(), self.old), previous=a.public(self.old))
+        self.old = self.latest = release('v5.2.1', 1, False)
+        self.draft, self.new = release(), release(draft=False)
+        self.s = dict(pins=a.pins(self.draft, self.old), previous=a.public(self.old))
+        self.lost = False
         self.sleep = self.enterContext(patch('time.sleep'))
         self.curl = self.enterContext(patch.object(a, 'curl', side_effect=self.download))
         self.problem = None
@@ -265,6 +275,14 @@ class Delivery(Sandbox):
     def answer(self, path, *args):
         if path == 'releases/latest':
             return self.latest
+        if path == 'releases/2':
+            if not args:
+                return self.draft
+            self.assertEqual(args, ('-X', 'PATCH', '-F', 'draft=false', '-F', 'prerelease=false', '-f', 'make_latest=true'))
+            if self.lost:
+                raise a.Unavailable('lost response')
+            self.latest = self.new
+            return self.new
         self.assertEqual(path, 'releases/1')
         if args:
             self.assertEqual(self.latest['id'], 2)
@@ -286,61 +304,109 @@ class Delivery(Sandbox):
     def test_public_bytes_and_retry(self):
         self.curl.side_effect = a.Unavailable('timeout')
         self.sleep.side_effect = lambda _: setattr(self.curl, 'side_effect', self.download)
-        a.verify_or_rollback(self.s, True)
-        self.assertEqual(self.curl.call_count, 15)
+        a.publish(self.s)
+        self.assertEqual(self.curl.call_count, 3 * len(FILES))
         self.assertEqual(self.latest['id'], 2)
 
-    def test_latest_id_and_ship_result(self):
-        self.latest = self.old
-        a.verify_or_rollback(self.s, False)
-        self.red(a.verify_or_rollback, self.s, True)
+    def test_lost_response_delayed_latest(self):
+        self.lost = True
+        self.red(a.publish, self.s)
+        self.assertEqual(self.sleep.call_count, 3)
+        self.curl.assert_not_called()
+        self.sleep.side_effect = lambda _: setattr(self, 'latest', self.new)
+        self.problem = '410'
+        self.assertIn('Takeoff Pal rollback', self.red(a.publish, self.s))
+        self.assertIs(self.latest, self.old)
+
+    def test_no_patch_on_rerun_manual_publication_or_unrelated_latest(self):
+        self.new['assets'][0]['size'] += 1
+        for attempt, draft, latest in [('2', self.draft, self.new), ('2', self.draft, self.old),
+                                       ('1', self.new, self.new), ('1', release(draft=False), self.old),
+                                       ('1', self.draft, release('v6.0.0', 3, False))]:
+            self.latest, self.draft = latest, draft
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT=attempt):
+                self.red(a.publish, self.s)
+            self.assertIs(self.latest, latest)
+        self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
         self.curl.assert_not_called()
 
-    def test_inconclusive_never_rolls_back(self):
-        for self.problem in ['503', 'stale']:
-            self.red(a.verify_or_rollback, self.s, True)
-        self.curl.side_effect = a.Unavailable('timeout')
-        self.red(a.verify_or_rollback, self.s, True)
-        self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
+    def test_each_asset_needs_its_own_confirmation(self):
+        def mixed(url, *args):
+            if TAG in url:
+                if url.endswith(FILES[0]):
+                    return inconclusive, ''
+                if url.endswith(FILES[1 + (self.sleep.call_count % 2 if alternating else 0)]):
+                    return '410', ''
+            return self.download(url, *args)
+        self.curl.side_effect = mixed
+        for alternating, inconclusive in [(True, '503'), (False, '503'), (False, '200')]:  # 200 without a file
+            self.latest = self.old
+            with self.subTest(alternating=alternating, inconclusive=inconclusive):
+                message = self.red(a.publish, self.s)
+                self.assertEqual(self.latest['id'], 2 if alternating else 1)
+                self.assertTrue(any(c.args[0].endswith(FILES[-1]) for c in self.curl.call_args_list))
+                if not alternating:
+                    self.assertIn(FILES[1], message)
 
-    def test_confirmed_bad_even_after_failed_ship_restores_and_fails_loudly(self):
+    def test_inconclusive_never_rolls_back(self):
+        for self.problem in ['503', 'stale', 'timeout']:
+            self.latest = self.old
+            if self.problem == 'timeout':
+                self.curl.side_effect = a.Unavailable('timeout')
+            self.red(a.publish, self.s)
+            self.assertIs(self.latest, self.new)
+
+    def test_confirmed_bad_restores_and_fails_loudly(self):
         for self.problem, change in [('404', {}), ('410', {}), ('short', {}), ('corrupt', {}), ('', dict(immutable=False)),
                                      ('', dict(assets=[])), ('', dict(assets=self.old['assets'] + [asset('extra')]))]:
-            self.latest = release(draft=False) | change
-            self.assertIn('Takeoff Pal rollback — v5.2.2 -> v5.2.1', self.red(a.verify_or_rollback, self.s, False))
+            self.new = release(draft=False) | change
+            self.assertIn('Takeoff Pal rollback — v5.2.2 -> v5.2.1', self.red(a.publish, self.s))
             self.assertIs(self.latest, self.old)
             self.assertIn('/download/v5.2.1/', self.curl.call_args.args[0])
 
     def test_rollback_waits_for_restored_links_and_reports_uncertainty(self):
         self.problem = '404'
         self.curl.side_effect = lambda *args: ('503', '') if self.latest is self.old else self.download(*args)
-        self.assertIn('rollback — v5.2.2 -> v5.2.1 (unconfirmed)', self.red(a.verify_or_rollback, self.s, True))
+        self.assertIn('rollback — v5.2.2 -> v5.2.1 (unconfirmed)', self.red(a.publish, self.s))
         self.assertEqual(self.sleep.call_count, 6)
 
     def test_predecessor_and_last_moment_id_guard(self):
         self.problem = '404'
-        for obj, change in [(self.old, dict(immutable=False)), (self.old['assets'][0], dict(size=42))]:
-            with patch.dict(obj, change):
-                self.red(a.verify_or_rollback, self.s, True)
+        with patch.object(self.curl, 'side_effect', lambda url, *args: ('503', '') if 'v5.2.1' in url
+                          else self.download(url, *args)):
+            self.assertRegex(self.red(a.publish, self.s), r'v5\.2\.2.*rollback aborted.*download')
+        for obj, change in [(self.old, dict(immutable=False)), (self.old['assets'][0], dict(size=42)),
+                            (self.old, dict(assets=None))]:
+            with self.subTest(change=change), patch.dict(obj, change), patch.object(self, 'latest', self.old):
+                self.assertRegex(self.red(a.publish, self.s), r'v5\.2\.2.*rollback aborted')
         def moved(url, *args):
             if 'v5.2.1' in url:
                 self.latest = release('v6.0.0', 3, False)
             return self.download(url, *args)
-        self.curl.side_effect = moved
-        self.red(a.verify_or_rollback, self.s, True)
-        self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
+        self.latest, self.curl.side_effect = self.old, moved
+        self.assertRegex(self.red(a.publish, self.s), r'v5\.2\.2.*Latest moved')
+        self.assertFalse(any(c.args[0] == 'releases/1' and 'PATCH' in c.args for c in self.api.call_args_list))
 
 class Estimator(Sandbox):
     def test_trusted_full_head_and_last_unambiguous_pass(self):
         def comment(who, when, verdict='PASS', author=TIM, sha=HEAD):
             return dict(user=dict(login=author), created_at=str(when), body=f'{who} on {sha}: VERDICT: {verdict}')
         first, neon = comment('Astra 6.3 xhigh', 1), comment('Gemini 4 Neon', 3, author='bentelega2020')
-        for pair in [[first, neon], [comment('Codex', 2), neon], [comment('Astra', 0, 'FAIL'), first, neon]]:
+        veto = dict(user=dict(login=TIM), state='CHANGES_REQUESTED', commit_id=HEAD, submitted_at='4')
+        for fence in ['```', '~~~~']:
+            with self.subTest(fence=fence):
+                example = f"{fence}text\n{first['body']}\n{neon['body']}\n{fence}"
+                self.assertTrue(g.reviews([first | dict(body=example)], HEAD))
+                self.assertFalse(g.reviews([first, neon, comment('Astra', 4) | dict(body=example)], HEAD))
+        for pair in [[first, neon], [comment('Codex', 2), neon], [comment('Astra', 0, 'FAIL'), first, neon],
+                     [first, neon, veto | dict(state='DISMISSED')], [first, neon, veto | dict(user=dict(login='other'))]]:
             self.assertFalse(g.reviews(pair, HEAD))
-        for bad in [[first], [neon], [neon, comment('Codex', 4)], [first, comment('Neon', 1)],
+        for bad in [[first, neon, veto], [first, neon, comment('Astra', 0, 'NEEDS_FIXES') | dict(updated_at='4')],
+                    [first], [neon], [neon, comment('Codex', 4)], [first, comment('Neon', 1)],
                     [first, comment('Neon', 2, author='other')], [first, comment('Neon', 2, sha=SHA)],
                     [first, neon, comment('Security', 2, 'BLOCK')], [first, neon | dict(state='DISMISSED')]]:
-            self.assertTrue(g.reviews(bad, HEAD))
+            with self.subTest(comments=bad):
+                self.assertTrue(g.reviews(bad, HEAD))
 
     def test_required_actions_and_all_other_ci_and_statuses(self):
         checks = [dict(id=i, head_sha=SHA, name=n, app=dict(slug='github-actions'), status='completed',
@@ -390,31 +456,29 @@ def workflow(name):
     return yaml.safe_load((HERE / f'workflows/{name}.yml').read_text())
 
 class Wiring(unittest.TestCase):
+    auto, ship = workflow('auto-publish'), workflow('ship')
+
     def test_triggers_and_distinct_concurrency(self):
-        auto, ship = workflow('auto-publish'), workflow('ship')
+        auto, ship = self.auto, self.ship
         self.assertEqual(auto[True], dict(workflow_run=dict(workflows=['Build'], branches=['main'], types=['completed']),
             push=dict(branches=['main'], paths=['e2e/**']), schedule=[dict(cron='*/10 * * * *')], workflow_dispatch=None))
-        lock = {'group': 'ship-publish', 'cancel-in-progress': False}
-        self.assertEqual(auto['concurrency'], lock | dict(group='auto-publish'))
-        self.assertEqual(ship['concurrency'], 'ship')
-        for job in [auto['jobs']['verify'], ship['jobs']['publish']]:
-            self.assertEqual(job['concurrency'], lock)
+        self.assertEqual(auto['concurrency'], {'group': 'auto-publish', 'cancel-in-progress': False})
+        self.assertEqual(auto['jobs']['ship'].get('concurrency'), 'ship')
+        self.assertIn("inputs.release_id && github.run_id || 'ship'", ship['concurrency'])
         self.assertEqual(workflow('site-health')[True]['workflow_run']['workflows'], ['Ship', 'Auto publish'])
         mac = str(workflow('mac-sign-selftest'))
         for name in ['.github/*.py', 'test_auto_publish.py', 'auto-publish']:
             self.assertIn(name, mac)
 
     def test_reservation_and_read_only_gates(self):
-        jobs, ship = workflow('auto-publish')['jobs'], workflow('ship')['jobs']
-        self.assertEqual(set(jobs), {'find', 'gate', 'reserve', 'ship', 'verify'})
+        jobs, ship = self.auto['jobs'], self.ship['jobs']
+        self.assertEqual(set(jobs), {'find', 'gate', 'reserve', 'ship'})
         for guard in [REPO, 'refs/heads/main', 'github.run_attempt']:
             self.assertIn(guard, jobs['find']['if'])
         self.assertEqual(jobs['reserve']['needs'], ['find', 'gate'])
         self.assertEqual(jobs['ship']['uses'], './.github/workflows/ship.yml')
         self.assertEqual(jobs['ship']['permissions']['contents'], 'write')
-        self.assertIn('always()', jobs['verify']['if'])
-        for name in ['verify', 'ship']:
-            self.assertIn("needs.reserve.outputs.ok == 'true'", jobs[name]['if'])
+        self.assertIn("needs.reserve.outputs.ok == 'true'", jobs['ship']['if'])
         for gate in [jobs['gate'], ship['gate']]:
             self.assertEqual(gate['environment'], 'release-gate')
             self.assertEqual(gate['permissions'], dict(contents='read'))
@@ -423,27 +487,59 @@ class Wiring(unittest.TestCase):
             self.assertEqual({v for k, v in app.items() if k.startswith('permission-')}, {'read'})
             self.assertEqual('--decide' in str(gate), gate is jobs['gate'])
 
+    def test_timeouts_and_secret_scope(self):
+        auto, ship = self.auto['jobs'], self.ship
+        for job in [auto['find'], auto['gate'], auto['reserve'], ship['jobs']['gate']]:
+            with self.subTest(needs=job.get('needs')):
+                self.assertIn(job.get('timeout-minutes'), range(1, 11))
+        self.assertEqual(auto['ship']['secrets'], {'TAKEOFFPAL_BETA_KEY': '${{ secrets.TAKEOFFPAL_BETA_KEY }}'})
+        self.assertIn('TAKEOFFPAL_BETA_KEY', ship[True]['workflow_call']['secrets'])
+
     def test_direct_dispatch_and_only_main_caller(self):
-        ship = workflow('ship')
-        self.assertEqual(list(ship[True]['workflow_dispatch']['inputs']), ['tag'])
-        pins = ship[True]['workflow_call']['inputs']
+        check = self.ship['jobs']['check']
+        self.assertNotIn(REPO + '/.github/workflows/ship.yml@', check.get('if', ''))
+        guard = check['steps'][0]
+        self.assertIn('workflow_ref', guard['env']['JOB_REF'])
+        self.assertIn('workflow_sha', guard['env']['JOB_SHA'])
+        ref = 'refs/heads/main'
+        direct = f'{REPO}/.github/workflows/ship.yml@{ref}'
+        manual = dict(GITHUB_REPOSITORY=REPO, GITHUB_REF=ref, GITHUB_WORKFLOW_REF=direct, JOB_REF=direct,
+                      JOB_SHA=HEAD, GITHUB_WORKFLOW_SHA=HEAD, GITHUB_RUN_ATTEMPT='2',
+                      GITHUB_EVENT_NAME='workflow_dispatch', RELEASE_ID='')
+        fork = direct.replace(REPO, 'user/fork').replace(ref, 'refs/tags/test')
+        auto = manual | dict(GITHUB_WORKFLOW_REF=direct.replace('ship.yml', 'auto-publish.yml'),
+                             GITHUB_RUN_ATTEMPT='1', RELEASE_ID='2')
+        valid = [manual, manual | dict(GITHUB_REPOSITORY='user/fork', GITHUB_REF='refs/tags/test',
+                                     JOB_REF=fork, GITHUB_WORKFLOW_REF=fork), auto, auto | dict(GITHUB_EVENT_NAME='push')]
+        invalid = [manual | dict(RELEASE_ID='2'), manual | dict(GITHUB_EVENT_NAME='push'),
+                   manual | dict(JOB_REF=fork), auto | dict(JOB_SHA=SHA), auto | dict(GITHUB_RUN_ATTEMPT='2'),
+                   auto | dict(GITHUB_WORKFLOW_REF=auto['GITHUB_WORKFLOW_REF'].replace('auto-', 'Auto-')),
+                   auto | dict(GITHUB_REF='refs/heads/Main')]
+        for env in valid + invalid:
+            with self.subTest(env=env):
+                self.assertEqual(subprocess.run(['bash', '-e', '-c', guard['run']], env=env).returncode == 0, env in valid)
+
+    def test_only_automatic_push_enters_publish_and_verify(self):
+        self.assertEqual(list(self.ship[True]['workflow_dispatch']['inputs']), ['tag'])
+        pins = self.ship[True]['workflow_call']['inputs']
         names = {'tag', 'commit', 'release_id', 'assets_digest', 'latest_id'}
         self.assertEqual(set(pins), names)
-        self.assertEqual(set(workflow('auto-publish')['jobs']['ship']['with']), names)
-        jobs = ship['jobs']
+        self.assertEqual(set(self.auto['jobs']['ship']['with']), names)
+        jobs = self.ship['jobs']
         self.assertEqual(set(jobs), {'check', 'gate', 'publish'})
-        self.assertIn(REPO + '/.github/workflows/ship.yml@', jobs['check']['if'])
-        self.assertIn(REPO + '/.github/workflows/auto-publish.yml@refs/heads/main', jobs['check']['if'])
         self.assertEqual(jobs['gate']['needs'], 'check')
         self.assertIn('github.workflow_ref', jobs['gate']['if'])
         publish = jobs['publish']
-        for check in ["needs.check.result == 'success'", "needs.gate.result == 'success'", "needs.gate.result == 'skipped'"]:
+        for check in ["needs.check.result == 'success'", "needs.gate.result == 'success'",
+                      "needs.gate.result == 'skipped'", "github.run_attempt == '1'"]:
             self.assertIn(check, publish['if'])
         pre, push = publish['steps'][-2:]
         self.assertTrue('pre_publish' in pre['run'] and 'gate' in pre['if'])
         self.assertIn('tag -a "$TAG" -m "Estimator $(cat "$RUNNER_TEMP/commit")"\n', push['run'])
-        self.assertLess(push['run'].index('git push'), push['run'].index('PATCH'))
-        self.assertIn('releases/$RELEASE_ID', push['run'])
+        self.assertIn('steps.pre.outputs.snapshot', push['env'].get('SNAPSHOT', ''))
+        self.assertEqual(pre['id'], 'pre')
+        self.assertLess(push['run'].index('git push'), push['run'].index('auto_publish.py publish'))
+        self.assertIn('if [ "$GATE" = success ]', push['run'])
         self.assertIn('gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest', push['run'])
 
 

@@ -66,9 +66,9 @@ def candidate(rows, latest):
     def version(tag):
         return tuple(map(int, TAG.fullmatch(tag).groups()))
 
-    floor = max(version(latest['tag_name']), (5, 2, 1))
+    floor = max(version(public(latest)['tag']), (5, 2, 1))
     drafts = [r for r in rows if r['draft'] is True and r['prerelease'] is False
-              and TAG.fullmatch(r['tag_name']) and version(r['tag_name']) > floor]
+              and TAG.fullmatch(r['tag_name'] or '') and version(r['tag_name']) > floor]
     if drafts:
         draft = max(drafts, key=lambda r: version(r['tag_name']))
         require(sum(r['tag_name'] == draft['tag_name'] for r in rows) == 1, 'Ambiguous release tag')
@@ -90,7 +90,7 @@ def identity(row):
 
 def public(row):
     require(row.get('immutable') is True and row['draft'] is False and row['prerelease'] is False
-            and TAG.fullmatch(row['tag_name']), 'Expected an immutable production release')
+            and TAG.fullmatch(row['tag_name'] or ''), 'Expected an immutable production release')
     return identity(row)
 
 def pins(draft, latest):
@@ -107,13 +107,15 @@ def provenance(paths):
         commit = api(f'commits/{sha}')
         signature = commit['commit']['verification']
         require(signature['verified'] is True and signature['reason'] == 'valid'
-                and commit['author']['login'] == TIM and commit['committer']['login'] in (TIM, 'web-flow'),
+                and (commit['author'] or {}).get('login') == TIM
+                and (commit['committer'] or {}).get('login') in (TIM, 'web-flow'),
                 'Unverified hands-on evidence')
         pulls = api(f'commits/{sha}/pulls')
         require(len(pulls) == 1, 'Expected one introducing PR for hands-on evidence')
         pr = api(f"pulls/{pulls[0]['number']}")
         require(pr['merged_at'] and pr['base']['ref'] == 'main' and pr['base']['repo']['full_name'] == REPO
-                and pr['user']['login'] == pr['merged_by']['login'] == TIM, 'Expected Tim to open and merge proof')
+                and pr['user']['login'] == (pr['merged_by'] or {}).get('login') == TIM,
+                'Expected Tim to open and merge proof')
 
 def no_duplicates(pairs):
     obj = dict(pairs)
@@ -159,28 +161,29 @@ def records(tag, installers):
 def pages(path):
     return api(path + '?per_page=100', '--paginate', '--slurp')
 
-def select(latest):
-    return candidate([r for page in pages('releases') for r in page], latest)
+def select():
+    latest = api('releases/latest')
+    return latest, candidate([r for page in pages('releases') for r in page], latest)
 
 def available(s):
-    if any(r['status'] != 'completed' for p in pages('actions/workflows/ship.yml/runs') for r in p['workflow_runs']):
-        return False
-    return env['GITHUB_EVENT_NAME'] == 'workflow_dispatch' or sum(
-        r['context'] == s['key'] for page in pages(f"commits/{s['anchor']}/statuses") for r in page) < MAX_ATTEMPTS
+    if env['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
+        count = sum(r['context'] == s['key'] for page in pages(f"commits/{s['anchor']}/statuses") for r in page)
+        require(count < MAX_ATTEMPTS, f"{s['pins']['tag']} exhausted {MAX_ATTEMPTS} attempts. "
+                "Fix the failure, then choose Run workflow in Auto publish.")
+    return all(r['status'] == 'completed' for p in pages('actions/workflows/ship.yml/runs') for r in p['workflow_runs'])
 
 def find():
-    latest = api('releases/latest')
-    draft = select(latest)
+    latest, draft = select()
     if not draft:
         return
     p = pins(draft, latest)
     tag, ref = p['tag'], 'refs/tags/' + latest['tag_name']
     tree = git('ls-tree', 'HEAD', '--', 'e2e/' + tag)
     key = 'ship/attempt/' + digest([tag, p['commit'], p['assets_digest'], tree])
-    s = dict(pins=p, previous=public(latest), key=key, anchor=git('rev-parse', ref + '^{commit}'))
+    s = dict(pins=p, key=key, anchor=git('rev-parse', ref + '^{commit}'))
     if not available(s):
         return
-    delivery(latest, head=True)
+    require(not delivery(latest, head=True), 'Cannot confirm previous release downloads')
     annotation = git('cat-file', '-p', ref) if git('cat-file', '-t', ref) == 'tag' else ''
     base = re.findall(r'^Estimator ([a-f0-9]{40})$', annotation, re.M)
     meta = assets(draft)
@@ -189,14 +192,14 @@ def find():
 
 def recheck(p):
     require(env['GITHUB_RUN_ATTEMPT'] == '1', 'Use Run workflow for a fresh attempt')
-    latest = api('releases/latest')
-    draft = select(latest)
+    latest, draft = select()
     require(draft and pins(draft, latest) == p, 'Latest or draft changed')
     require(api('git/ref/heads/main')['object']['sha'] == env['GITHUB_SHA'], 'main moved')
+    return identity(latest)
 
 def reserve(s):
     recheck(s['pins'])
-    require(available(s), 'Ship active or retry limit reached')
+    require(available(s), 'Ship active')
     description = 'run ' + env['GITHUB_RUN_ID']
     status = api('statuses/' + s['anchor'], '-f', 'state=success', '-f', 'context=' + s['key'],
                  '-f', 'description=' + description)
@@ -215,8 +218,9 @@ def pre_publish(p):
                                    for leg in legs), 'Unexpected Estimator commit')
     require(digest({f.name: file_meta(f) for f in (root / 'again').iterdir()}) == p['assets_digest'],
             'Downloaded draft differs from reservation')
-    recheck(p)
+    previous = recheck(p)
     require(0 <= time.time() - int(env['GATE_AT']) <= 120, 'Estimator gate expired before tagging')
+    output('snapshot', json.dumps(dict(pins=p, previous=previous)))
 
 def curl(url, *args):
     dest = () if '--output' in args else ('--output', os.devnull)
@@ -225,60 +229,82 @@ def curl(url, *args):
 
 def delivery(row, direct=False, head=False):
     root = f'https://github.com/{REPO}/releases'
+    errors = {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, meta in assets(row).items():
             url = f"{root}/download/{row['tag_name']}/{name}"
-            if not (direct or head):
-                code, redirect = curl(f'{root}/latest/download/{name}')
-                require(code not in ('404', '410'), f'Missing Latest download for {name}')
-                if not code.startswith('3') or redirect != url:
-                    raise Unavailable(f'Latest redirect unsettled for {name}')
-            path = Path(tmp) / name
-            args = ('--head',) if head else ('--output', str(path))
-            code, _ = curl(url, '--location', *args)
-            require(code not in ('404', '410'), f'Missing download for {name}')
-            if code != '200':
-                raise Unavailable(f'Cannot confirm download for {name}')
-            require(head or file_meta(path) == meta, f'Wrong public bytes for {name}')
+            try:
+                if not (direct or head):
+                    code, redirect = curl(f'{root}/latest/download/{name}')
+                    require(code not in ('404', '410'), f'Missing Latest download for {name}')
+                    if not code.startswith('3') or redirect != url:
+                        raise Unavailable(f'Latest redirect unsettled for {name}')
+                path = Path(tmp) / name
+                args = ('--head',) if head else ('--output', str(path))
+                code, _ = curl(url, '--location', *args)
+                require(code not in ('404', '410'), f'Missing download for {name}')
+                if code != '200':
+                    raise Unavailable(f'Cannot confirm download for {name}')
+                require(head or file_meta(path) == meta, f'Wrong public bytes for {name}')
+            except Blocked as exc:
+                errors[name] = exc
+            except OSError:
+                errors[name] = Unavailable(f'Cannot read download for {name}')
+    return errors
 
-def verify_latest(p, success):
-    """Allow a minute for GitHub to settle. A transient error is never evidence for rollback."""
-    previous_bad = False
+def verify_latest(p):
+    """Require consecutive definitive failures of the same asset or release metadata."""
+    previous = set()
     for attempt in range(4):
         try:
             latest = api('releases/latest')
             if latest['id'] != p['release_id']:
-                if not success:
-                    return
                 raise Unavailable('Latest differs from expected release')
             require(public(latest).items() <= p.items(), 'Public release differs from expected files')
-            return delivery(latest)
+            errors = delivery(latest)
         except Blocked as exc:
-            bad = not isinstance(exc, Unavailable)
-            if attempt == 3:
-                if bad and previous_bad:
-                    return str(exc)
-                raise
-            previous_bad = bad
-            time.sleep(20)
+            errors = {'release': exc}
+        if not errors:
+            return
+        bad = {key for key, error in errors.items() if not isinstance(error, Unavailable)}
+        if attempt == 3:
+            if confirmed := previous & bad:
+                return str(errors[min(confirmed)])
+            raise Unavailable(f"{p['tag']} unconfirmed. {next(iter(errors.values()))}")
+        previous = bad
+        time.sleep(20)
 
-def verify_or_rollback(s, success):
-    p, prev = s['pins'], s['previous']
-    reason = verify_latest(p, success)
-    if not reason:
-        return
+def rollback(p, prev, reason):
     target = f"releases/{prev['release_id']}"
-    old = api(target)
-    require(public(old) == prev, 'Unsafe rollback target')
-    delivery(old, direct=True)
-    require(api('releases/latest')['id'] == p['release_id'], 'Latest moved before rollback')
+    try:
+        old = api(target)
+        require(public(old) == prev, 'Unsafe rollback target')
+        require(not delivery(old, direct=True), 'Cannot confirm predecessor downloads')
+        require(api('releases/latest')['id'] == p['release_id'], 'Latest moved before rollback')
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, Blocked) else f'Cannot verify predecessor or Latest ({type(exc).__name__})'
+        raise Blocked(f"{p['tag']} rollback aborted. {detail}\n\n{reason}")
     title = f"Takeoff Pal rollback — {p['tag']} -> {prev['tag']}"
     try:
         api(target, '-X', 'PATCH', '-f', 'make_latest=true')
-        require(not verify_latest(prev, True), 'Rollback delivery failed')
+        require(not verify_latest(prev), 'Rollback delivery failed')
     except Exception:
         raise Blocked(f'{title} (unconfirmed)\n\n{reason}. Check Latest and public links immediately.')
     raise Blocked(f'{title}\n\n{reason}')
+
+def publish(s):
+    p = s['pins']
+    require(env['GITHUB_RUN_ATTEMPT'] == '1', 'Use Run workflow for a fresh attempt')
+    target = f"releases/{p['release_id']}"
+    draft = api(target)
+    require(draft['draft'] is True and draft['prerelease'] is False and pins(draft, api('releases/latest')) == p,
+            'Latest or draft changed before publishing')
+    try:
+        api(target, '-X', 'PATCH', '-F', 'draft=false', '-F', 'prerelease=false', '-f', 'make_latest=true')
+    finally:
+        # A lost PATCH response may still have made this release Latest.
+        if reason := verify_latest(p):
+            rollback(p, s['previous'], reason)
 
 def cli():
     command = sys.argv[1]
@@ -290,8 +316,8 @@ def cli():
     elif command == 'reserve':
         reserve(json.loads(env['SNAPSHOT']))
     else:
-        require(command == 'verify_or_rollback', 'Unknown command')
-        verify_or_rollback(json.loads(env['SNAPSHOT']), env['SHIP_RESULT'] == 'success')
+        require(command == 'publish', 'Unknown command')
+        publish(json.loads(env['SNAPSHOT']))
 
 
 if __name__ == '__main__':
