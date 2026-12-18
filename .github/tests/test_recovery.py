@@ -148,6 +148,24 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaises(probe.urllib.error.HTTPError):
                 probe.call(session, 'license')
 
+    def test_saved_job_409_and_503_require_same_failure_on_both_runners(self):
+        session = dict(origin='http://127.0.0.1:1', token='fixture')
+        for route in ('project/open', 'project/create'):
+            for code in (409, 503):
+                error = probe.urllib.error.HTTPError('', code, '', {}, None)
+                with self.subTest(route=route, status=code), patch.object(probe.urllib.request, 'urlopen', side_effect=error):
+                    with self.assertRaisesRegex(probe.CustomerFailure, f'{route}/{code}'):
+                        probe.call(session, route)
+                    with self.assertRaises(probe.urllib.error.HTTPError):
+                        probe.call(session, 'startup')
+                    operation = 'Customer ' + route.replace('/', ' ') + ' failed'
+                    signal = f'{operation} ({code})'
+                    first = job('first', marker=signal)
+                    self.assertTrue(recovery.reproduced([first, job('second', marker=signal)]))
+                    self.assertFalse(recovery.reproduced([first, job('second', marker=operation)]))
+                    other = signal.replace(str(code), '503' if code == 409 else '409')
+                    self.assertFalse(recovery.reproduced([first, job('second', marker=other)]))
+
 
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -166,7 +184,7 @@ class RecoveryTests(unittest.TestCase):
                                     GITHUB_STEP_SUMMARY=str(self.tmp / 'summary'), GITHUB_OUTPUT=str(self.tmp / 'out')))
         self.row = dict(id=33, run_attempt=1, head_sha=BASE, actor=dict(login=common.BOT), event='workflow_dispatch',
                         conclusion='success')
-        self.job = dict(name='publish', head_sha=BASE, status='completed', conclusion='success',
+        self.job = dict(id=19, name='publish', head_sha=BASE, status='completed', conclusion='success',
                         started_at='2026-12-15T00:04:00Z', completed_at='2026-12-15T00:06:00Z')
         def mock(name, **kw):
             return self.enterContext(patch.object(recovery, name, **kw))
@@ -178,12 +196,33 @@ class RecoveryTests(unittest.TestCase):
         self.mark = mock('mark')
         self.out = mock('output')
 
+    def test_manual_receipt_bound_to_one_immutable_release(self):
+        self.annotation.return_value = BASE, None
+        self.row['actor']['login'] = 'Timothy-design77'
+        rows = [self.row]
+        self.api.side_effect = lambda path: self.old if path == 'releases/tags/' + TAG else dict(workflow_runs=rows)
+        line = f"2026-12-15T00:05:00.123Z https://github.com/{common.RELEASES}/releases/tag/{TAG}\n".encode()
+        with patch.object(recovery, 'run', return_value=line) as log:
+            self.assertTrue(recovery.approved(self.old))
+            changed = [dict(self.old['assets'][0], digest='sha256:' + '0' * 64), *self.old['assets'][1:]]
+            for change in [dict(id=8, tag_name='v5.2.3'), dict(id=8), dict(assets=changed)]:
+                with self.subTest(keys=list(change)):
+                    self.assertFalse(recovery.approved(dict(self.old, **change)))
+            log.return_value = line + line.replace(TAG.encode(), b'v5.2.3')
+            self.assertFalse(recovery.approved(self.old))
+            log.return_value = line
+            rows.append(dict(self.row, id=99))
+            self.assertFalse(recovery.approved(self.old))
+
     def test_manual_success_requires_matching_publish_job_for_predecessor(self):
         self.annotation.return_value = BASE, 'Estimator ' + BASE
         self.row['actor']['login'] = 'Timothy-design77'
+        self.api.side_effect = [dict(workflow_runs=[self.row]), self.old]
+        line = f"2026-12-15T00:05:00.123Z https://github.com/{common.RELEASES}/releases/tag/{TAG}\n".encode()
+        with patch.object(recovery, 'run', return_value=line):
+            self.assertTrue(recovery.approved(self.old))
         self.api.side_effect = None
         self.api.return_value = dict(workflow_runs=[self.row])
-        self.assertTrue(recovery.approved(self.old))
         self.row['conclusion'] = 'failure'
         self.assertFalse(recovery.approved(self.old))
         self.row['conclusion'] = 'success'
@@ -260,6 +299,26 @@ class RecoveryTests(unittest.TestCase):
             recovery.classify()
         self.out.assert_called_once_with('confirmed', True)
         self.mark.assert_not_called()
+
+    @patch.object(recovery, 'approved', return_value=True)
+    def test_malformed_automatic_release_is_discovered_and_restored(self, approved):
+        files = self.old['assets']
+        for assets in [files[1:], files + [dict(files[0], name='extra')],
+                       [dict(files[0], digest='sha256:' + '0' * 64), *files[1:]]]:
+            with self.subTest(count=len(assets)), patch.object(recovery, 'verify_downloads') as verify:
+                bad = dict(self.old, assets=assets)
+                self.api.side_effect = [bad, self.target]
+                recovery.discover()
+                pair = self.out.call_args_list[-2].args[1]
+                self.assertFalse(pair['matched'])
+                later = dict(bad, assets=[dict(a, download_count=9) for a in assets])
+                self.api.side_effect = [bad, self.target, later, self.target, self.target, self.target]
+                with patch.dict(os.environ, PAIR=json.dumps(pair), RESULT='skipped'):
+                    recovery.classify()
+                    self.out.assert_called_with('confirmed', True)
+                    recovery.restore()
+                verify.assert_called_with(self.prior, restored=True)
+                self.api.assert_any_call('releases/1', '-X', 'PATCH', '-f', 'make_latest=true')
 
     @patch.object(recovery, 'approved', return_value=True)
     def test_immutable_exact_older_predecessor_reverified_before_restore(self, approved):

@@ -99,6 +99,18 @@ jobs:
       - name: Customer project open failed
         if: failure() && steps.test.outputs.problem == 'project/open'
         run: echo "Project open returned a server error"
+      - name: Customer project create failed (409)
+        if: failure() && steps.test.outputs.problem == 'project/create/409'
+        run: echo 'Project create returned 409'
+      - name: Customer project create failed (503)
+        if: failure() && steps.test.outputs.problem == 'project/create/503'
+        run: echo 'Project create returned 503'
+      - name: Customer project open failed (409)
+        if: failure() && steps.test.outputs.problem == 'project/open/409'
+        run: echo 'Project open returned 409'
+      - name: Customer project open failed (503)
+        if: failure() && steps.test.outputs.problem == 'project/open/503'
+        run: echo 'Project open returned 503'
       - name: Customer saved job mismatch
         if: failure() && steps.test.outputs.problem == 'reopen'
         run: echo "Reopened job differs"

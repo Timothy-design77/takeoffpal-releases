@@ -7,22 +7,41 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_common import (BOT, FEED, INSTALLERS, RELEASES, annotation, api, digest, file_digest, jobs, latest_link, main,
-                            mark, markers, notice, output, published, require, run, summary, version, workflow_run)
+from release_common import (BOT, Blocked, FEED, INSTALLERS, RELEASES, annotation, api, assets, digest, file_digest, jobs,
+                            latest_link, main, mark, markers, notice, output, published, published_identity, require,
+                            run, summary, version, workflow_run)
 
 INCONCLUSIVE = 'ship/inconclusive/'
 CHECKED = 'ship/probed/'
 RESTORED = 'ship/restored/'
 SIGNALS = {'Customer download missing', 'Customer digest mismatch', 'Customer installation failed',
            'Customer project create failed', 'Customer project open failed', 'Customer startup failed',
-           'Customer saved job mismatch'}
+           'Customer saved job mismatch'} | {f'Customer project {op} failed ({code})'
+                                            for op in ('create', 'open') for code in (409, 503)}
 
 
-def published_by(latest, commit, row):
-    return (row['event'] == 'workflow_dispatch' and row['head_sha'] == commit and
-            any(j['name'] == 'publish' and j['head_sha'] == commit and j['status'] == 'completed'
-                and j['started_at'] and j['completed_at'] and j['started_at'] <= latest['published_at'] <= j['completed_at']
-                for j in jobs(row['id'], row['run_attempt'])))
+def publish_jobs(latest, commit, row):
+    if row['event'] != 'workflow_dispatch' or row['head_sha'] != commit:
+        return []
+    return [j for j in jobs(row['id'], row['run_attempt'])
+            if j['name'] == 'publish' and j['head_sha'] == commit and j['status'] == 'completed'
+            and j['started_at'] and j['completed_at'] and j['started_at'] <= latest['published_at'] <= j['completed_at']]
+
+
+def manual_approval(latest, commit, target):
+    path = f'actions/workflows/ship.yml/runs?branch=main&head_sha={commit}&status=success&per_page=100'
+    rows = api(path)
+    matches = [job for row in rows['workflow_runs'] if row['actor']['login'] != BOT and row['conclusion'] == 'success'
+               for job in publish_jobs(latest, commit, row) if job['conclusion'] == 'success']
+    if len(matches) != 1 or rows.get('total_count', 0) > len(rows['workflow_runs']):
+        return False
+    # Manual gh release edit prints the published URL. Resolve its unique, immutable
+    # tag to the actual release ID and complete asset fingerprint. Never echo logs.
+    raw = run('gh', 'api', f"repos/{RELEASES}/actions/jobs/{matches[0]['id']}/logs")
+    urls = re.findall(rb'(?m)^[0-9T:.-]+Z +(https://github\.com/[^\r\n ]+/releases/tag/[^\r\n ]+)\r?$', raw)
+    tag = target['tag']
+    return (urls == [f'https://github.com/{RELEASES}/releases/tag/{tag}'.encode()]
+            and published(api('releases/tags/' + tag)) == target)
 
 
 def approved(latest):
@@ -30,9 +49,7 @@ def approved(latest):
     target = published(latest)
     commit, message = annotation(target['tag'])
     if not message or re.fullmatch(r'Estimator [0-9a-f]{40}\s*', message):
-        path = f'actions/workflows/ship.yml/runs?branch=main&head_sha={commit}&status=success&per_page=100'
-        return any(row['actor']['login'] != BOT and row['conclusion'] == 'success'
-                   and published_by(latest, commit, row) for row in api(path)['workflow_runs'])
+        return manual_approval(latest, commit, target)
     record = receipt(message)
     if not record or record[2:4] != (str(target['id']), digest(target)):
         return False
@@ -67,16 +84,30 @@ def receipt(message):
     return match.groups()
 
 
+def observed(latest):
+    current = published_identity(latest)
+    try:
+        current['assets'] = assets(latest)
+    except Blocked:
+        # Never send unexpected names to the runner matrix. Pin the malformed
+        # set for the pre-restore comparison without treating it as executable.
+        # Download counts may change even on an immutable release.
+        invalid = sorted(digest([a.get(k) for k in ('name', 'state', 'size', 'digest')]) for a in latest['assets'])
+        current.update(assets={}, invalid=digest(invalid))
+    return current
+
+
 def publication(latest, commit, record):
     run_id, attempt, rid, expected, prior, fingerprint = record
-    current = published(latest)
+    current = published_identity(latest)
     row = workflow_run('ship', run_id, attempt)
-    require(str(current['id']) == rid and row['actor']['login'] == BOT and published_by(latest, commit, row),
+    require(str(current['id']) == rid and row['actor']['login'] == BOT and len(publish_jobs(latest, commit, row)) == 1,
             'Latest does not match the automatic Ship publish job')
     previous = api('releases/' + prior)
     target = published(previous)
     require(str(target['id']) == prior and digest(target) == fingerprint and version(target['tag']) < version(current['tag'])
             and approved(previous), 'Cannot prove the approved predecessor. Inspect Latest immediately.')
+    current = observed(latest)
     return dict(commit=commit, current=current, previous=target, expected=expected, matched=digest(current) == expected)
 
 
@@ -173,7 +204,7 @@ def restore():
     context = RESTORED + str(old['id'])
     require(not markers(commit, context), 'Already rolled back this release')
     verify_downloads(target)
-    require(published(api('releases/latest')) == old, 'Latest changed during rollback verification')
+    require(observed(api('releases/latest')) == old, 'Latest changed during rollback verification')
     result = api(f"releases/{target['id']}", '-X', 'PATCH', '-f', 'make_latest=true')
     require(published(result) == target and published(api('releases/latest')) == target,
             'Rollback API result or Latest mismatch')

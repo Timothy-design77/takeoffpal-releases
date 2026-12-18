@@ -204,7 +204,10 @@ jobs:
           retention-days: 7
 
   publish:
+    name: ${{ inputs.approval != '' && 'Prepare automatic Ship' || 'publish' }}
     needs: check
+    outputs:
+      snapshot: ${{ steps.evidence.outputs.snapshot }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: ship
@@ -231,14 +234,12 @@ jobs:
           cd "$RUNNER_TEMP/again"
           cat "$RUNNER_TEMP"/verified/verified-*/sha256 | sha256sum --strict -c || { echo "::error::The draft changed after the check job verified it"; exit 1; }
       - name: Bind automatic Ship to the approved files and predecessor
+        id: bind
         if: inputs.approval != ''
         env:
           APPROVAL: ${{ inputs.approval }}
         run: python3 -I .github/automatic_ship.py bind
-      - name: Push the release tag and publish the draft as Latest
-        env:
-          DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
-          APPROVAL: ${{ inputs.approval }}
+      - name: Check release assets and update note
         run: |
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
           installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
@@ -264,6 +265,12 @@ jobs:
               assert m["sha256"].lower() == msha.lower(), f"latest.json mac sha256 {m['sha256']!r} is not {msha}"
           EOF
           fi
+      - name: Push the release tag and publish the draft as Latest
+        if: inputs.approval == ''
+        env: &tag-env
+          DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          APPROVAL: ${{ inputs.approval }}
+        run: &tag-and-publish |
           # the tag carries the verified commit, so the next Ship compares against this build, not editable notes;
           # dated by its commit, so a re-run makes the same tag object and its push is a no-op
           GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" git -c user.name=Ship -c user.email=ship@users.noreply.github.com \
@@ -277,3 +284,66 @@ jobs:
           else
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
           fi
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        if: inputs.approval != ''
+      - id: evidence
+        if: inputs.approval != ''
+        env:
+          GH_TOKEN: ''
+          BOUND: ${{ steps.bind.outputs.bound }}
+        run: uv run --no-project --with pillow==13.0.0 python -I .github/auto_publish.py evidence
+
+  reverify:
+    needs: publish
+    if: inputs.approval != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-gate
+    outputs:
+      fresh: ${{ steps.check.outputs.fresh }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        id: estimator
+        with:
+          app-id: ${{ vars.ESTIMATOR_GATE_APP_ID }}
+          private-key: ${{ secrets.ESTIMATOR_GATE_APP_KEY }}
+          owner: Timothy-design77
+          repositories: Estimator
+          permission-contents: read
+          permission-checks: read
+          permission-statuses: read
+          permission-pull-requests: read
+          permission-issues: read
+      - id: check
+        env:
+          GH_TOKEN: ${{ steps.estimator.outputs.token }}
+          SNAPSHOT: ${{ needs.publish.outputs.snapshot }}
+        run: python3 -I .github/auto_publish.py reverify
+
+  finish:
+    name: ${{ inputs.approval != '' && 'publish' || 'Finish automatic Ship' }}
+    needs: reverify
+    if: inputs.approval != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ship
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FRESH: ${{ needs.reverify.outputs.fresh }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify final authorization
+        env:
+          APPROVAL: ${{ inputs.approval }}
+        run: python3 -I .github/automatic_ship.py prepare
+      - name: Push the release tag and publish the draft as Latest
+        env: *tag-env
+        run: *tag-and-publish

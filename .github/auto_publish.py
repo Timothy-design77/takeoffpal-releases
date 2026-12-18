@@ -5,14 +5,15 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from estimator_gate import History
 from recovery import ready
 from release_common import (BOT, Blocked, FEED, HERE, INSTALLERS, RELEASES, SHA, TAG, all_items, annotation, api, assets,
-                            digest, file_digest, jobs, main, mark, markers, notice, output, production, published,
-                            require, run, summary, version)
+                            authorized_commit, digest, file_digest, jobs, main, mark, markers, notice, output, production,
+                            published, require, run, summary, version)
 
 checker = importlib.import_module('check-e2e-record')
 FOLDED_VERSION = 'v5.2.1'
@@ -90,15 +91,14 @@ def record(tag, platform, installer, records, seen=None):
         data = json.loads(path.read_bytes())
     except ValueError:
         return None
+    if not isinstance(data, dict):
+        return None
+    steps = data.get('steps')
+    entries = [data, *steps.values()] if isinstance(steps, dict) else [data]
+    if (any(isinstance(e, dict) and (e.get('result') == 'fail' or e.get('used_workarounds') is True) for e in entries)
+            and str(data.get('installer_sha256', '')).lower() == file_digest(installer)):
+        return False
     if problems:
-        # A recorded customer failure on these bytes needs investigation.
-        # Do not ask Tim to repeat the same failing test.
-        steps = data.get('steps') if isinstance(data, dict) else None
-        if (isinstance(data, dict) and str(data.get('installer_sha256', '')).lower() == file_digest(installer)
-                and (data.get('result') == 'fail' or data.get('used_workarounds') is True or
-                     any(isinstance(step, dict) and step.get('result') == 'fail'
-                         for step in (steps.values() if isinstance(steps, dict) else [])))):
-            return False
         return None
     shots = []
     if seen is None:
@@ -144,7 +144,7 @@ def manual_tag(row):
             raw = run('gh', 'api', f"repos/{RELEASES}/actions/jobs/{job['id']}/logs")
         except Blocked:
             continue
-        match = re.search(rb'(?m)^[0-9T:.-]+Z +TAG: (v[0-9]+\.[0-9]+\.[0-9]+)\s*$', raw[:32768])
+        match = re.search(rb'(?m)^[0-9T:.-]+Z +TAG: ([^\r\n]+)\r?$', raw[:32768])
         if match:
             return match[1].decode()
     raise Blocked('Cannot identify failed manual Ship. Inspect its check logs.')
@@ -195,23 +195,42 @@ def inspect_files():
     identity = snap['identity']
     check_files(identity['tag'], identity['assets'], root)
     require(manifest(root / INSTALLERS['windows']) == identity['source'], 'Draft notes differ from Setup build manifest')
+    evidence(snap, root)
+
+
+def evidence(snap, root):
     seen = set()
-    snap['records'] = {p: record(identity['tag'], p, root / name, HERE.parent / 'e2e', seen)
+    snap['records'] = {p: record(snap['identity']['tag'], p, root / name, HERE.parent / 'e2e', seen)
                        for p, name in INSTALLERS.items()}
     output('snapshot', snap)
+
+
+def ship_evidence():
+    evidence(json.loads(os.environ['BOUND']), Path(os.environ['RUNNER_TEMP']) / 'again')
 
 
 def required_platforms(changed, unknown):
     return [p for p in INSTALLERS if unknown or any(checker.touched(path, p) for path in changed)]
 
 
-def private():
-    snap = json.loads(os.environ['SNAPSHOT'])
+def verify(snap):
     history = History(Path(os.environ['RUNNER_TEMP']) / 'private')
     tip = history.pin()
     changed = history.verify(snap['base'], snap['identity']['source'], tip)
     require(history.current_tip() == tip, 'Estimator moved during checks')
-    output('gate', dict(passed=True, snapshot=digest(snap), required=required_platforms(changed, changed is None)))
+    return dict(passed=True, snapshot=digest(snap), required=required_platforms(changed, changed is None))
+
+
+def private():
+    output('gate', verify(json.loads(os.environ['SNAPSHOT'])))
+
+
+def reverify():
+    snap = json.loads(os.environ['SNAPSHOT'])
+    gate = verify(snap)
+    decide(snap, gate)
+    output('fresh', dict(at=int(time.time()), identity=digest(snap['identity']), attempt=snap['attempt'],
+                         required=gate['required']))
 
 
 def decide(snap, gate):
@@ -220,10 +239,9 @@ def decide(snap, gate):
     required = gate['required']
     require(gate['passed'] is True and gate['snapshot'] == digest(snap) and isinstance(required, list)
             and set(required) <= INSTALLERS.keys(), 'Incomplete private verification')
-    evidence = {p: snap['records'].get(p) for p in required}
-    require(all(value is not False for value in evidence.values()),
+    require(all(value is not False for value in snap['records'].values()),
             'A fresh-install test failed or needed a workaround. Investigate the build.')
-    missing = [p for p in required if not evidence[p]]
+    missing = [p for p in required if not snap['records'].get(p)]
     title = f"Waiting on Tim's hands-on test: {tag}"
     if missing:
         body = ('Please test the exact draft installers on fresh machines. Add a passing record and screenshots '
@@ -234,9 +252,29 @@ def decide(snap, gate):
         notice(title, body)
 
 
+def verify_authors(tag, required):
+    # The caller pins this checkout to releases main. Only Tim is a documented account.
+    for platform in required:
+        path = f'e2e/{tag}/{platform}.json'
+        rows = api(f"commits?sha={os.environ['GITHUB_SHA']}&path={path}&per_page=1")
+        require(len(rows) == 1 and SHA.fullmatch(rows[0].get('sha', ''))
+                and (rows[0].get('author') or {}).get('login') == 'Timothy-design77'
+                and rows[0].get('commit', {}).get('verification', {}).get('verified') is True,
+                'Unverified hands-on record author')
+
+
 def dispatched(anchor, key):
-    return any(m['context'] == key and m['description'].startswith('dispatched ')
-               for m in markers(anchor, key))
+    for marker in markers(anchor, key):
+        match = re.fullmatch(r'request (\d+)/(\d+) ship (\d+)', marker['description'])
+        if marker['context'] != key or not match or not authorized_commit(*match.groups()):
+            continue
+        # A veto during Ship needs another full dispatch once the private gate clears.
+        # Keep the hold on failed installer checks (reverify skipped).
+        checks = [step for job in jobs(match[3], 1) for step in [job, *job.get('steps', [])]
+                  if step['name'] in ('reverify', 'Verify final authorization')]
+        if not any(step['conclusion'] in ('failure', 'cancelled', 'timed_out') for step in checks):
+            return True
+    return False
 
 
 def recheck(snap):
@@ -254,29 +292,26 @@ def dispatch():
     if dispatched(anchor, key):
         summary('Already dispatched with these files and records. Check Ship.')
         return
-    draft, latest = recheck(snap)
+    _, latest = recheck(snap)
     ready(latest)
-    decide(snap, json.loads(os.environ['GATE']))
-    mark(anchor, key, 'reserved ' + os.environ['GITHUB_RUN_ID'])
-    try:
-        recheck(snap)
-        check_ship(draft)
-        tag = draft['tag_name']
-        fingerprint = digest([os.environ['GITHUB_SHA'], snap['identity']])
-        approval = f"{os.environ['GITHUB_RUN_ID']}/{snap['attempt']}/{fingerprint}"
-        result = api('actions/workflows/ship.yml/dispatches', '-H', 'X-GitHub-Api-Version: 2026-03-10',
-                     '-f', 'ref=main', '-f', 'inputs[tag]=' + tag, '-f', 'inputs[approval]=' + approval)
-        ship = result['workflow_run_id']
-        require(type(ship) is int and ship > 0, 'Ship dispatch did not return a run ID')
-    except Exception:
-        # Even a lost response cannot authorize a Ship: it must find its own
-        # run ID in the successful final job of this exact Auto publish attempt.
-        mark(anchor, key, 'failed ' + os.environ['GITHUB_RUN_ID'])
-        raise
-    mark(anchor, key, f'dispatched {ship}')
+    gate = json.loads(os.environ['GATE'])
+    decide(snap, gate)
+    verify_authors(snap['identity']['tag'], gate['required'])
+    draft, _ = recheck(snap)
+    check_ship(draft)
+    tag = draft['tag_name']
+    fingerprint = digest([os.environ['GITHUB_SHA'], snap['identity']])
+    origin = f"{os.environ['GITHUB_RUN_ID']}/{snap['attempt']}"
+    result = api('actions/workflows/ship.yml/dispatches', '-H', 'X-GitHub-Api-Version: 2026-03-10',
+                 '-f', 'ref=main', '-f', 'inputs[tag]=' + tag, '-f', f'inputs[approval]={origin}/{fingerprint}')
+    ship = result['workflow_run_id']
+    require(type(ship) is int and ship > 0, 'Ship dispatch did not return a run ID')
+    # Workflow concurrency serializes requests. Only a successful final job makes one binding.
+    mark(anchor, key, f'request {origin} ship {ship}')
     output('ship', ship)
     summary(f'Started Ship for {tag}. Ship must still pass all its checks.')
 
 
 if __name__ == '__main__':
-    sys.exit(main(dict(inventory=inventory, inspect=inspect_files, private=private, dispatch=dispatch)))
+    sys.exit(main(dict(inventory=inventory, inspect=inspect_files, private=private, dispatch=dispatch,
+                       evidence=ship_evidence, reverify=reverify)))

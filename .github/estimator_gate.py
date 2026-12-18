@@ -60,7 +60,7 @@ def ci_problems(merge, head, verify_fallback=None):
 
 
 def reviews(comments, head):
-    events = sorted((c.get('submitted_at') or c.get('updated_at') or c.get('created_at') or '', c.get('body') or '')
+    events = sorted((c.get('submitted_at') or c.get('created_at') or '', c.get('body') or '')
                     for c in comments if c.get('state') != 'DISMISSED'
                     and (c.get('user') or {}).get('login') in TRUSTED)
     latest = {}

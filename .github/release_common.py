@@ -75,10 +75,14 @@ def assets(release):
     return meta
 
 
-def published(release):
+def published_identity(release):
     require(production(release) and release.get('immutable') is True and type(release['id']) is int,
             'Expected an immutable published production release')
-    return dict(id=release['id'], tag=release['tag_name'], assets=assets(release))
+    return dict(id=release['id'], tag=release['tag_name'])
+
+
+def published(release):
+    return dict(published_identity(release), assets=assets(release))
 
 
 def annotation(tag):
@@ -119,6 +123,13 @@ def workflow_run(name, run_id, attempt):
             and row['head_repository']['full_name'] == RELEASES and SHA.fullmatch(row['head_sha']),
             'Unexpected workflow provenance')
     return row
+
+
+def authorized_commit(run_id, attempt, ship):
+    row = workflow_run('auto-publish', run_id, attempt)
+    if row['conclusion'] == 'success' and any(
+            j['name'] == f'Authorize Ship {ship}' and j['conclusion'] == 'success' for j in jobs(run_id, attempt)):
+        return row['head_sha']
 
 
 def notice(title, body):

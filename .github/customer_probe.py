@@ -95,8 +95,11 @@ def call(session, route, data=None):
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
-        if route in ('project/create', 'project/open') and error.code == 500:
-            raise CustomerFailure(route)
+        if route in ('project/create', 'project/open'):
+            if error.code == 500:
+                raise CustomerFailure(route)
+            if error.code in (409, 503):
+                raise CustomerFailure(f'{route}/{error.code}')
         raise
 
 

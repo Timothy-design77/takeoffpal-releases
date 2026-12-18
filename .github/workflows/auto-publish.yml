@@ -23,6 +23,7 @@ jobs:
     permissions:
       contents: write  # private draft downloads
       statuses: read
+      actions: read  # reconcile the authorization job before skipping a duplicate
     runs-on: ubuntu-latest
     timeout-minutes: 12
     outputs:
