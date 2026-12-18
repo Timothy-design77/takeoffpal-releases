@@ -1,7 +1,11 @@
 {
-  "_what": "Read by ship.yml. 'required': Ship refuses to publish that installer unless it is signed in the signer's name below, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state), but a signed installer must still be the signer's, and a latest.json naming mac publishes only under mac 'required'. apple_team_id is the signer's Apple Team ID: Mac signing and Ship's check of a signed DMG refuse to run until it is recorded here. Flip to 'required' in a reviewed commit right after the first signed release is Latest; never back without Tim's yes.",
+  "_what": "Read by ship.yml and the signing workflows. windows and mac 'required': Ship refuses to publish that installer unless it is signed, whatever secrets or variables are set. 'optional': unsigned is allowed (today's state; do not flip either to required until the first signed release is Latest), but a signed installer must still pass the signer check, and a latest.json naming mac publishes only under mac 'required'. signer is the one Apple Developer ID name (Mac). signers is the Windows Authenticode allow-list: a signed Setup.exe must have exactly one CN, and that CN must be one of these strings, and it must be timestamped. Unsigned or any other CN fails. Names are not added from signer automatically. apple_team_id is the Apple Team ID: Mac signing and Ship's check of a signed DMG refuse to run until it is recorded here. Never set required back to optional without Tim's yes.",
   "windows": "optional",
   "mac": "optional",
   "apple_team_id": "",
-  "signer": "TakeoffPal LLC"
+  "signer": "TakeoffPal LLC",
+  "signers": [
+    "Timothy Dunkin JR",
+    "TakeoffPal LLC"
+  ]
 }
