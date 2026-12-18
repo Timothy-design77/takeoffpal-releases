@@ -86,9 +86,11 @@ def run_model(source):
         command = shlex.split(override)
         require(command, 'invalid test command')
     else:
-        command = ['agy', '-p', PROMPT, '--model', 'gemini-4-neon-xhigh', '--mode', 'plan',
+        command = ['agy', '-p', PROMPT, '--model', MODEL, '--mode', 'plan', '--sandbox', '--disable-slash-commands',
                    '--settings', json.dumps(READ_ONLY), '--print-timeout', '15m']
-    with tempfile.TemporaryDirectory(prefix='cut-check-', dir=Path.home()) as directory:
+    scratch = Path.home() / '.cache' / 'takeoffpal-cut-check'
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='cut-check-', dir=scratch) as directory:
         (Path(directory) / 'changes.diff').write_text(source, encoding='utf-8')
         result = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True, timeout=1200)

@@ -328,9 +328,10 @@ class ShipGate(E2ERecord):
         result = subprocess.run([sys.executable, '-I', str(self.checkout / '.github/check-e2e-record.py'),
                                  'v5.3.0', 'macos', str(self.installer), str(self._changed_all()), 'e2e'],
                                 cwd=self.checkout, capture_output=True, text=True,
-                                env={**os.environ, 'RUNNER_TEMP': str(self.root)})
+                                env={**os.environ, 'RUNNER_TEMP': str(self.root),
+                                                 'GITHUB_REPOSITORY': 'Timothy-design77/no-such-repo-for-tests'})
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('Front-end cut check failed', result.stdout)  # unknown, or resolved from Latest's installer and different
+        self.assertIn('previous Latest Estimator commit unknown', result.stdout)
 
 
     def test_web_records_do_not_need_a_cut_check(self):
@@ -338,8 +339,6 @@ class ShipGate(E2ERecord):
         self.assertIn("if platform != 'web' and cut_check(tag):", source)
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 def fake_appimage(folder, commit):
     """An AppImage-like file: runtime bytes holding an old 'hsqs' (major 1), then a zstd SquashFS with build-manifest.json."""
@@ -388,7 +387,8 @@ class InstallerFallback(unittest.TestCase):
         finally:
             urllib.request.urlopen = real
 
-    @unittest.skipUnless(shutil.which('mksquashfs') and (shutil.which('7z') or shutil.which('7zz')), 'needs mksquashfs and 7z')
+    @unittest.skipUnless(shutil.which('mksquashfs') and any(shutil.which(t) for t in ('7z', '7zz', 'unsquashfs')),
+                     'needs mksquashfs and 7z or unsquashfs')
     def test_reads_source_commit_from_latest_installer(self):
         self.assertEqual(self.resolve(self.serve(fake_appimage(self.root, OLD))), OLD)
 
@@ -397,9 +397,10 @@ class InstallerFallback(unittest.TestCase):
         self.assertEqual(self.resolve(self.serve(b'not an appimage hsqs')), '')
 
 
-@unittest.skipUnless(shutil.which('mksquashfs') and (shutil.which('7z') or shutil.which('7zz')), 'needs mksquashfs and 7z')
+@unittest.skipUnless(shutil.which('mksquashfs') and any(shutil.which(t) for t in ('7z', '7zz', 'unsquashfs')),
+                     'needs mksquashfs and 7z or unsquashfs')
 class Pipeline(unittest.TestCase):
-    """apartmentserver's timer run: a request becomes a pushed cut-check/<tag> branch with only the report."""
+    """apartmentserver's timer run: a request becomes a pushed cut-check/<tag>-<candidate8>-<previous8> branch."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -424,16 +425,23 @@ class Pipeline(unittest.TestCase):
         self.git(self.rel, 'commit', '-qm', 'releases fixture')
         self.git(self.rel, 'remote', 'add', 'origin', str(self.remote))
         self.git(self.rel, 'push', '-q', 'origin', 'HEAD:refs/heads/main')
-        self.git(self.rel, 'checkout', '-q', '--orphan', 'cut-check-requests')
-        self.git(self.rel, 'rm', '-rfq', '.')
-        (self.rel / 'cut-check-requests.json').write_text(json.dumps([{'tag': TAG, 'candidate_commit': self.new}]))
-        self.git(self.rel, 'add', 'cut-check-requests.json')
-        self.git(self.rel, 'commit', '-qm', 'requests')
-        self.git(self.rel, 'push', '-q', 'origin', 'cut-check-requests')
-        self.git(self.rel, 'checkout', '-q', '-f', 'main')
+        self.requests([{'tag': TAG, 'candidate_commit': self.new, 'previous_commit': self.old}])
         stub = self.root / 'model.py'
         stub.write_text('print(' + repr(json.dumps({'proposals': [idea('Old menu', 'unclear')]})) + ')\n')
         self.stub = shlex.join([sys.executable, str(stub)])
+        self.branch = f'cut-check/{TAG}-{self.new[:8]}-{self.old[:8]}'
+
+    def requests(self, items):
+        if self.git(self.rel, 'branch', '--list', 'cut-check-requests'):
+            self.git(self.rel, 'checkout', '-q', 'cut-check-requests')
+        else:
+            self.git(self.rel, 'checkout', '-q', '--orphan', 'cut-check-requests')
+            self.git(self.rel, 'rm', '-rfq', '.')
+        (self.rel / 'cut-check-requests.json').write_text(json.dumps(items))
+        self.git(self.rel, 'add', 'cut-check-requests.json')
+        self.git(self.rel, 'commit', '-qm', 'requests')
+        self.git(self.rel, 'push', '-q', '-f', 'origin', 'cut-check-requests')
+        self.git(self.rel, 'checkout', '-q', '-f', '--detach', 'main')
 
     def git(self, cwd, *args):
         return subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', *args],
@@ -444,56 +452,32 @@ class Pipeline(unittest.TestCase):
         self.git(self.est, 'commit', '-qm', 'fixture')
         return self.git(self.est, 'rev-parse', 'HEAD')
 
-    def pipeline(self, latest_body):
-        image = Path(tempfile.mkdtemp(dir=self.root))
-        body = fake_appimage(image, self.old) if latest_body else None
+    def pipeline(self):
+        return subprocess.run([sys.executable, '-IB', str(HERE / 'cut_check_pipeline.py'), str(self.rel), str(self.est)],
+                              capture_output=True, text=True, env=dict(os.environ, CUT_CHECK_MODEL_CMD=self.stub))
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(inner):
-                if inner.path.endswith('/releases/latest'):
-                    inner.send_response(200)
-                    inner.end_headers()
-                    inner.wfile.write(json.dumps({'tag_name': 'v5.2.0', 'assets': [{
-                        'name': 'TakeoffPal-Linux-x86_64.AppImage',
-                        'browser_download_url': f'http://127.0.0.1:{inner.server.server_port}/latest.AppImage'}]}).encode())
-                    return
-                inner.send_response(200 if body is not None else 404)
-                inner.end_headers()
-                inner.wfile.write(body or b'')
-
-            def log_message(inner, *args):
-                pass
-        server = HTTPServer(('127.0.0.1', 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            code = ('import runpy, sys, urllib.request\n'
-                    'real = urllib.request.urlopen\n'
-                    'base = sys.argv[1]\n'
-                    'urllib.request.urlopen = lambda url, timeout=None: real(base + ("/releases/latest"'
-                    ' if "api.github.com" in url else "/latest.AppImage"), timeout=timeout)\n'
-                    'sys.argv = sys.argv[2:]\n'
-                    'runpy.run_path(sys.argv[0], run_name="__main__")\n')
-            return subprocess.run([sys.executable, '-IB', '-c', code, f'http://127.0.0.1:{server.server_port}',
-                                   str(HERE / 'cut_check_pipeline.py'), str(self.rel), str(self.est)],
-                                  capture_output=True, text=True, env=dict(os.environ, CUT_CHECK_MODEL_CMD=self.stub))
-        finally:
-            server.shutdown()
-            server.server_close()
+    def remote_branches(self):
+        return self.git(self.root, '--git-dir', str(self.remote), 'for-each-ref', '--format=%(refname)',
+                        'refs/heads/cut-check/')
 
     def test_request_becomes_report_branch(self):
-        result = self.pipeline(True)
+        result = self.pipeline()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.git(self.root, '--git-dir', str(self.remote), 'rev-parse', '--verify', f'refs/heads/cut-check/{TAG}')
-        changed = self.git(self.root, '--git-dir', str(self.remote), 'diff', '--name-only', 'main', f'cut-check/{TAG}')
+        self.assertEqual(self.remote_branches(), f'refs/heads/{self.branch}')
+        changed = self.git(self.root, '--git-dir', str(self.remote), 'diff', '--name-only', 'main', self.branch)
         self.assertEqual(sorted(changed.split()), [f'cut-check/{TAG}/cut-check.json', f'cut-check/{TAG}/cut-check.md'])
         report = json.loads(self.git(self.root, '--git-dir', str(self.remote), 'show',
-                                     f'cut-check/{TAG}:cut-check/{TAG}/cut-check.json'))
+                                     f'{self.branch}:cut-check/{TAG}/cut-check.json'))
         self.assertEqual((report['candidate_commit'], report['previous_commit']), (self.new, self.old))
-        again = self.pipeline(True)
+        again = self.pipeline()
         self.assertNotIn('pushed', again.stdout)
 
     def test_unresolved_previous_pushes_nothing(self):
-        result = self.pipeline(False)
+        self.requests([{'tag': TAG, 'candidate_commit': self.new, 'previous_commit': ''}])
+        result = self.pipeline()
         self.assertIn('unresolved', result.stdout)
-        self.assertEqual(self.git(self.root, '--git-dir', str(self.remote), 'for-each-ref', '--format=%(refname)',
-                                  'refs/heads/cut-check/'), '')
+        self.assertEqual(self.remote_branches(), '')
+
+
+if __name__ == '__main__':
+    unittest.main()

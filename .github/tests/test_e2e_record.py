@@ -107,7 +107,8 @@ class E2ERecord(unittest.TestCase):
         if new is not None and getattr(self, 'cut_report', True):
             self.write_cut_report(new, prev='' if prev == '' else (self.prev if prev is None else prev))
         env = {**os.environ, 'TAG': 'v5.3.0', 'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root),
-               'PYTHON': sys.executable, 'INSTALLER': self.installer.name}
+               'PYTHON': sys.executable, 'INSTALLER': self.installer.name,
+               'GITHUB_REPOSITORY': 'Timothy-design77/no-such-repo-for-tests'}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=self.checkout, env=env,
                                 capture_output=True, text=True)
         out = result.stdout + result.stderr

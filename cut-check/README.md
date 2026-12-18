@@ -13,15 +13,15 @@ clearly obsolete. A report or passing gate never constitutes approval.
 
 ## Automatic, no manual step
 
-1. cut-check-requests.yml runs every 15 minutes. It lists draft releases tagged vX.Y.Z that have no
-   report on main and writes them, with the Estimator commit named in the draft, to
-   cut-check-requests.json on the cut-check-requests branch.
-2. The systemd user timer takeoffpal-cut-check.timer on apartmentserver runs
-   .github/cut_check_pipeline.py as tim. For each request it finds the previous Latest's Estimator commit
-   (its tag's Estimator line, or its published Linux AppImage build-manifest.json), runs
-   cut_check.py, and pushes branch cut-check/<tag> with only the two report files.
-3. cut-check-report.yml opens a PR for that branch and merges it when the branch changes only those two
-   files and check_cut_check.py accepts the report.
+1. cut-check-requests.yml runs every 15 minutes. It lists draft releases tagged vX.Y.Z whose report on main is
+   missing or out of date, and writes them, with the draft's Estimator commit (from its Linux AppImage) and the
+   previous Latest's Estimator commit, to cut-check-requests.json on the cut-check-requests branch.
+2. The systemd user timer takeoffpal-cut-check.timer on apartmentserver runs .github/cut_check_pipeline.py as tim.
+   For each request it runs cut_check.py and pushes branch cut-check/<tag>-<candidate8>-<previous8> with only the
+   two report files. It never force-pushes.
+3. cut-check-report.yml, every 15 minutes from main, opens a PR for each report branch and merges it when the branch
+   changes only those two regular files, main's check_cut_check.py accepts the report, and the report matches a
+   current request.
 4. Ship's fresh-install E2E record step runs check_cut_check.py on every platform leg before publish.
 
 ## How the review runs

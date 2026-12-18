@@ -92,18 +92,56 @@ def validate(report, tag, candidate):
     return unclear
 
 
-def previous_from_latest_installer():
-    """Estimator commit of the current Latest release, from its published Linux AppImage's build-manifest.json.
-    Used when Latest's tag carries no 'Estimator <sha>' line (v5.2.0 and earlier). Returns '' if unresolvable."""
+def manifest_commit(image):
+    """Estimator commit in an AppImage's build-manifest.json (SquashFS 4.0 payload), or '' if unreadable."""
+    import mmap
     import shutil
     import struct
     import subprocess
     import tempfile
-    import urllib.request
-    sevenzip = shutil.which('7z') or shutil.which('7zz')
-    unsquashfs = None if sevenzip else shutil.which('unsquashfs')
-    if not (sevenzip or unsquashfs):
+    tools = [t for t in (shutil.which('7z'), shutil.which('7zz'), shutil.which('unsquashfs')) if t]
+    if not tools:
         return ''
+    try:
+        with open(image, 'rb') as handle, tempfile.TemporaryDirectory(dir=os.environ.get('RUNNER_TEMP') or None) as tmp:
+            data = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                i = -1
+                while True:
+                    i = data.find(b'hsqs', i + 1)
+                    if i < 0:
+                        return ''
+                    if struct.unpack_from('<H', data, i + 28)[0] != 4:
+                        continue
+                    fs = Path(tmp) / 'fs.squashfs'
+                    with fs.open('wb') as out:
+                        out.write(memoryview(data)[i:])
+                    manifest = Path(tmp) / 'build-manifest.json'
+                    for tool in tools:
+                        if manifest.exists() or manifest.is_symlink():
+                            manifest.unlink()
+                        if Path(tool).name == 'unsquashfs':
+                            command = [tool, '-q', '-f', '-d', tmp, str(fs), 'build-manifest.json']
+                        else:
+                            command = [tool, 'x', '-y', f'-o{tmp}', str(fs), 'build-manifest.json']
+                        subprocess.run(command, capture_output=True, timeout=300)
+                        if manifest.is_file() and not manifest.is_symlink():
+                            parsed = strict_json(manifest.read_text(encoding='utf-8'))
+                            commit = str(parsed.get('source_commit', '')) if isinstance(parsed, dict) else ''
+                            return commit if re.fullmatch('[0-9a-f]{40}', commit) else ''
+            finally:
+                data.close()
+    except (OSError, ValueError, KeyError, AttributeError, struct.error, subprocess.SubprocessError):
+        return ''
+    return ''
+
+
+def previous_from_latest_installer():
+    """Estimator commit of the current Latest release, from its published Linux AppImage's build-manifest.json.
+    Used when Latest's tag carries no 'Estimator <sha>' line (v5.2.0 and earlier). Returns '' if unresolvable."""
+    import shutil
+    import tempfile
+    import urllib.request
     try:
         repo = os.environ.get('GITHUB_REPOSITORY') or 'Timothy-design77/takeoffpal-releases'
         url = f'https://github.com/{repo}/releases/latest/download/TakeoffPal-Linux-x86_64.AppImage'
@@ -111,27 +149,8 @@ def previous_from_latest_installer():
             image = Path(tmp) / 'latest.AppImage'
             with urllib.request.urlopen(url, timeout=300) as response, image.open('wb') as out:
                 shutil.copyfileobj(response, out)
-            data = image.read_bytes()
-            i = -1
-            while True:
-                i = data.find(b'hsqs', i + 1)
-                if i < 0:
-                    return ''
-                if struct.unpack_from('<H', data, i + 28)[0] != 4:
-                    continue
-                fs = Path(tmp) / 'fs.squashfs'
-                fs.write_bytes(data[i:])
-                if sevenzip:
-                    subprocess.run([sevenzip, 'x', '-y', f'-o{tmp}', str(fs), 'build-manifest.json'],
-                                   capture_output=True, timeout=300)
-                else:
-                    subprocess.run([unsquashfs, '-q', '-f', '-d', tmp, str(fs), 'build-manifest.json'],
-                                   capture_output=True, timeout=300)
-                manifest = Path(tmp) / 'build-manifest.json'
-                if manifest.is_file():
-                    commit = str(strict_json(manifest.read_text(encoding='utf-8')).get('source_commit', ''))
-                    return commit if re.fullmatch('[0-9a-f]{40}', commit) else ''
-    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError):
+            return manifest_commit(image)
+    except (OSError, ValueError):
         return ''
 
 
@@ -148,13 +167,14 @@ def main(args):
         report = strict_json(record.read_text(encoding='utf-8'))
         unclear = validate(report, tag, candidate)
         # Ship saves Latest's annotated Estimator commit here when it can resolve the tag.
-        if os.environ.get('RUNNER_TEMP'):
-            prev = Path(os.environ['RUNNER_TEMP']) / 'prev'
-            previous = prev.read_text(encoding='utf-8').strip() if prev.exists() else ''
-            if not previous and os.environ.get('CUT_CHECK_SHIP') == '1':
+        ship = os.environ.get('CUT_CHECK_SHIP') == '1'
+        if os.environ.get('RUNNER_TEMP') or ship:
+            prev = Path(os.environ['RUNNER_TEMP']) / 'prev' if os.environ.get('RUNNER_TEMP') else None
+            previous = prev.read_text(encoding='utf-8').strip() if prev and prev.exists() else ''
+            if not previous and ship:
                 # Latest tag without an Estimator line (v5.2.0): read the commit from its published installer.
                 previous = previous_from_latest_installer()
-            if os.environ.get('CUT_CHECK_SHIP') == '1':
+            if ship:
                 require(previous, 'previous Latest Estimator commit unknown (no tag line and installer unreadable)')
             require(not previous or previous == report['previous_commit'], 'wrong previous Latest commit')
     except (OSError, UnicodeError):
