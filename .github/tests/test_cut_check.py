@@ -237,5 +237,56 @@ raise SystemExit({status})
             self.assertFalse(self.capture.exists())
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_e2e_record import E2ERecord  # noqa: E402  Ship's E2E step harness, which now also runs the cut check gate
+
+
+class ShipGate(E2ERecord):
+    """Ship's fresh-install E2E step runs the front-end cut check gate for every desktop release."""
+
+    def test_missing_report_blocks_release_even_with_passing_e2e_record(self):
+        self.record()
+        new = self.change('frontend/src/App.tsx')
+        self.cut_report = False
+        out = self.ship('passing E2E record, no cut-check report: refused', 1, new)
+        self.assertIn('Front-end cut check failed - missing cut-check.json or cut-check.md', out)
+
+    def test_missing_report_blocks_release_with_no_front_end_change(self):
+        self.cut_report = False
+        out = self.ship('no front-end change, no cut-check report: refused', 1,
+                        self.change('src/estimator/engine/rules.py'))
+        self.assertIn('Front-end cut check failed', out)
+
+    def test_present_report_passes(self):
+        self.record()
+        out = self.ship('passing E2E record and cut-check report: passes', 0, self.change('frontend/src/App.tsx'))
+        self.assertIn('Front-end cut check passed for v5.3.0', out)
+        out = self.ship('no front-end change, cut-check report present: passes', 0,
+                        self.change('src/estimator/engine/rules.py'))
+        self.assertIn('Front-end cut check passed for v5.3.0', out)
+
+    def test_report_for_another_build_blocks(self):
+        self.record()
+        new = self.change('frontend/src/App.tsx')
+        self.cut_report = False
+        self.write_cut_report('c' * 40, self.prev)
+        self.ship('cut-check report of another commit: refused', 1, new)
+
+    def test_unclear_items_are_listed_and_do_not_block(self):
+        self.record()
+        new = self.change('frontend/src/App.tsx')
+        self.cut_report = False
+        unclear = {'item': 'Legacy Units option', 'where': 'Settings', 'reason': 'Maybe replaced', 'verdict': 'unclear',
+                   'protected': False, 'needs_tim_yes': False, 'action': 'proposal_only'}
+        self.write_cut_report(new, self.prev, proposals=[unclear], unclear_for_tim=['Legacy Units option'])
+        out = self.ship('unclear cut listed for Tim: passes', 0, new)
+        self.assertIn('Unclear for Tim', out)
+        self.assertIn('Legacy Units option', out)
+
+    def test_web_records_do_not_need_a_cut_check(self):
+        source = (HERE / 'check-e2e-record.py').read_text()
+        self.assertIn("if platform != 'web' and cut_check(tag):", source)
+
+
 if __name__ == '__main__':
     unittest.main()

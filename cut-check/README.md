@@ -31,7 +31,8 @@ clearly obsolete. A report or passing gate never constitutes approval.
    **only** `cut-check/<tag>/cut-check.json` and `cut-check/<tag>/cut-check.md` in a record PR
    to the release repo. Merge that PR before manual Ship or before the draft is eligible for
    auto-publish. A later report alone might not cause an automatic retry.
-4. Ship checks the committed files for this tag and exact Estimator commit on every platform.
+4. Ship's fresh-install E2E record step (.github/check-e2e-record.py, run on every platform leg) first runs
+   .github/check_cut_check.py for desktop releases, so ship.yml itself is unchanged. It checks the committed files for this tag and exact Estimator commit on every platform.
    When Ship has the previous Latest annotation, it also compares the recorded baseline.
    Missing or invalid evidence blocks publication. JSON records the proposals and the
    `unclear_for_tim` list. The Markdown is for review. A failed model or parse writes no
