@@ -1,0 +1,176 @@
+name: Verify public Ship
+on:
+  workflow_run:
+    workflows: [Ship]
+    types: [in_progress, completed]
+    branches: [main]
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The start listener must never wait for Ship or for the probes of an older release.
+concurrency:
+  group: recovery-${{ github.event.action == 'in_progress' && github.run_id || 'verify' }}
+  queue: max
+
+jobs:
+  capture:
+    if: github.event.action == 'in_progress' && github.repository == 'Timothy-design77/takeoffpal-releases'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/recovery.py capture
+
+  discover:
+    if: >-
+      github.event.action != 'in_progress' && github.ref == 'refs/heads/main' &&
+      github.repository == 'Timothy-design77/takeoffpal-releases'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+      statuses: read
+    outputs:
+      pair: ${{ steps.check.outputs.pair }}
+      platforms: ${{ steps.check.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/recovery.py discover
+
+  probe:
+    needs: discover
+    if: needs.discover.outputs.pair != ''
+    name: ${{ matrix.sample }} ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [first, second]
+        platform: ${{ fromJSON(needs.discover.outputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || matrix.platform == 'macos' && 'macos-15' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xauth libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-shape0 libnss3 libegl1
+      - name: Allow time for public links to settle before confirmation
+        if: matrix.sample == 'second'
+        shell: bash
+        run: sleep 60
+      - name: Probe public Latest
+        id: test
+        shell: bash
+        env:
+          PAIR: ${{ needs.discover.outputs.pair }}
+          PLATFORM: ${{ matrix.platform }}
+          TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
+        run: |
+          if [ "$PLATFORM" = linux ]; then
+            xvfb-run -a python -I .github/customer_probe.py
+          else
+            python -I .github/customer_probe.py
+          fi
+      - name: Customer download missing
+        if: failure() && steps.test.outputs.problem == 'missing'
+        run: echo "Public download returned 404 or 410"
+      - name: Customer digest mismatch
+        if: failure() && steps.test.outputs.problem == 'digest'
+        run: echo "Public bytes differ"
+      - name: Customer installation failed
+        if: failure() && steps.test.outputs.problem == 'install'
+        run: echo "Installation failed"
+      - name: Customer startup failed
+        if: failure() && steps.test.outputs.problem == 'startup'
+        run: echo "App exited early or reported a startup failure"
+      - name: Customer saved job mismatch
+        if: failure() && steps.test.outputs.problem == 'reopen'
+        run: echo "Reopened job differs"
+
+  classify:
+    needs: [discover, probe]
+    if: always() && needs.discover.outputs.pair != '' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    outputs:
+      confirmed: ${{ steps.guard.outputs.confirmed }}
+      reason: ${{ steps.guard.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAIR: ${{ needs.discover.outputs.pair }}
+          RESULT: ${{ needs.probe.result }}
+        run: python3 -I .github/recovery.py classify
+
+  restore:
+    needs: [discover, classify]
+    if: always() && !cancelled() && needs.classify.outputs.confirmed == 'true'
+    concurrency:
+      group: ship
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PAIR: ${{ needs.discover.outputs.pair }}
+          REASON: ${{ needs.classify.outputs.reason }}
+        run: python3 -I .github/recovery.py restore
+
+  report:
+    needs: [discover, classify, restore]
+    if: always() && needs.classify.outputs.confirmed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PAIR: ${{ needs.discover.outputs.pair }}
+          REASON: ${{ needs.classify.outputs.reason }}
+          SWITCH: ${{ needs.restore.result }}
+        run: python3 -I .github/recovery.py report
