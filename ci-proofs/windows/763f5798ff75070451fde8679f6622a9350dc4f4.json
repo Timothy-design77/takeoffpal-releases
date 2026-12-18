@@ -1,0 +1,9 @@
+{
+  "schema": "takeoffpal.windows-install-proof.v1",
+  "installed_commit": "763f5798ff75070451fde8679f6622a9350dc4f4",
+  "run_id": 50376854848,
+  "run_attempt": 2,
+  "installer_sha256": "77ca71c59dd5469c291fb850824417dd4f426ae19ff30695d572a717f2eaabc5",
+  "expect": "open",
+  "results_sha256": "dca8b71aac4039bf5092515fe374ad0c6b34df42c7ab1bbf91c6977e36d12931"
+}
