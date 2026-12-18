@@ -80,9 +80,16 @@ def cut_check(tag):
     spec = importlib.util.spec_from_file_location('check_cut_check', Path(__file__).resolve().parent / 'check_cut_check.py')
     check_cut_check = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(check_cut_check)
+    for stream in (sys.stdout, sys.stderr):  # Windows legs: redirected stdout is cp1252, unclear items may not be
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     temp = Path(os.environ.get('RUNNER_TEMP') or '.')
     commit_file = temp / 'verified' / 'commit'
-    commit = commit_file.read_text(encoding='utf-8').strip() if commit_file.is_file() else ''
+    try:
+        commit = commit_file.read_text(encoding='utf-8').strip() if commit_file.is_file() else ''
+    except (OSError, UnicodeError):
+        commit = ''
+    os.environ['CUT_CHECK_SHIP'] = '1'  # Ship must know the previous Latest's Estimator commit (fail closed)
     return check_cut_check.main([tag, commit, 'cut-check'])
 
 

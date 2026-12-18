@@ -44,7 +44,7 @@ def protected_names(data):
 def collect(repo, tag, candidate, previous):
     def git(*args):
         return subprocess.run(['git', '--literal-pathspecs', *args], cwd=repo, check=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode('utf-8')
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode('utf-8', 'replace')
 
     for sha in (candidate, previous):
         require(git('cat-file', '-t', sha).strip() == 'commit', 'expected an Estimator commit')
@@ -114,6 +114,7 @@ def markdown(report):
 
 def generate(args):
     release_args(args.tag, args.candidate, args.previous)
+    require(args.candidate != args.previous, 'previous commit is the candidate itself')
     metadata, source = collect(args.estimator, args.tag, args.candidate, args.previous)
     mode, ideas = run_model(source, args.installed_runner)
     for idea in ideas:
@@ -145,5 +146,6 @@ if __name__ == '__main__':
     parser.add_argument('--installed-runner', action='store_true')
     try:
         generate(parser.parse_args())
-    except (ValueError, OSError, subprocess.SubprocessError):
-        sys.exit('Cut check failed. Check the release inputs, protected list and model run. No model output logged.')
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        detail = f' {error}' if isinstance(error, ValueError) else f' ({error.__class__.__name__})'
+        sys.exit(f'Cut check failed.{detail} Check the release inputs, protected list and model run. No model output logged.')

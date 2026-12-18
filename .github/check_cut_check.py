@@ -68,6 +68,7 @@ def validate(report, tag, candidate):
     require(type(report['schema_version']) is int and report['schema_version'] == 1, 'invalid schema version')
     release_args(tag, candidate, report['previous_commit'])
     require(report['tag'] == tag and report['candidate_commit'] == candidate, 'wrong release tag or Estimator commit')
+    require(report['previous_commit'] != candidate, 'previous commit is the candidate itself (empty self-diff)')
     require(report['model'] == MODEL and report['model_mode'] == 'neon', 'requires Gemini 4 Neon xhigh in neon mode')
     require(report['proposals_only'] is True and report['statement'] == STATEMENT, 'requires proposals only')
     try:
@@ -107,6 +108,8 @@ def main(args):
         if os.environ.get('RUNNER_TEMP'):
             prev = Path(os.environ['RUNNER_TEMP']) / 'prev'
             previous = prev.read_text(encoding='utf-8').strip() if prev.exists() else ''
+            if os.environ.get('CUT_CHECK_SHIP') == '1':
+                require(previous, 'previous Latest Estimator commit unknown (no Estimator line on its tag)')
             require(not previous or previous == report['previous_commit'], 'wrong previous Latest commit')
     except (OSError, UnicodeError):
         print('::error::Cannot read UTF-8 cut-check report')
@@ -123,5 +126,5 @@ def main(args):
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     sys.exit(main(sys.argv[1:]))

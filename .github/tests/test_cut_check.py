@@ -60,6 +60,10 @@ class Checker(Records):
         self.write_record()
         self.check(0)
 
+    def test_self_diff_report_blocks(self):
+        self.write_record(previous_commit=NEW)
+        self.check(1)
+
     def test_previous_latest_when_known(self):
         self.write_record()
         (self.root / 'prev').write_text(OLD + '\n')
@@ -282,6 +286,48 @@ class ShipGate(E2ERecord):
         out = self.ship('unclear cut listed for Tim: passes', 0, new)
         self.assertIn('Unclear for Tim', out)
         self.assertIn('Legacy Units option', out)
+
+    def test_unclear_item_outside_cp1252_does_not_block_on_windows_leg(self):
+        """Windows legs redirect stdout as cp1252; an unclear item with an arrow must still be listed, not crash."""
+        self.record()
+        new = self.change('frontend/src/App.tsx')
+        self.cut_report = False
+        unclear = {'item': 'Tools → Legacy Units option', 'where': 'Settings', 'reason': 'Maybe replaced',
+                   'verdict': 'unclear', 'protected': False, 'needs_tim_yes': False, 'action': 'proposal_only'}
+        self.write_cut_report(new, self.prev, proposals=[unclear], unclear_for_tim=[unclear['item']])
+        (self.root / 'verified').mkdir(exist_ok=True)
+        (self.root / 'verified/commit').write_text(new + '\n')
+        (self.root / 'prev').write_text(self.prev + '\n')
+        launcher = ('import io, runpy, sys; sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="cp1252"); '
+                    'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")')
+        step = subprocess.run([sys.executable, '-I', '-c', launcher, str(self.checkout / '.github/check-e2e-record.py'),
+                               'v5.3.0', 'macos', str(self.installer), str(self._changed_all()), 'e2e'],
+                              cwd=self.checkout, capture_output=True,
+                              env={**os.environ, 'RUNNER_TEMP': str(self.root), 'PYTHONIOENCODING': 'cp1252'})
+        out = (step.stdout + step.stderr).decode('utf-8', 'replace')
+        self.assertEqual(step.returncode, 0, out)
+        self.assertIn('Unclear for Tim', out)
+
+    def _changed_all(self):
+        path = self.root / 'changed-all.txt'
+        path.write_text('ALL\n')
+        return path
+
+    def test_unknown_previous_latest_blocks_in_ship(self):
+        self.record()
+        new = self.change('frontend/src/App.tsx')
+        (self.root / 'verified').mkdir(exist_ok=True)
+        (self.root / 'verified/commit').write_text(new + '\n')
+        (self.root / 'prev').unlink(missing_ok=True)
+        self.cut_report = False
+        self.write_cut_report(new, self.prev)
+        result = subprocess.run([sys.executable, '-I', str(self.checkout / '.github/check-e2e-record.py'),
+                                 'v5.3.0', 'macos', str(self.installer), str(self._changed_all()), 'e2e'],
+                                cwd=self.checkout, capture_output=True, text=True,
+                                env={**os.environ, 'RUNNER_TEMP': str(self.root)})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('previous Latest Estimator commit unknown', result.stdout)
+
 
     def test_web_records_do_not_need_a_cut_check(self):
         source = (HERE / 'check-e2e-record.py').read_text()
