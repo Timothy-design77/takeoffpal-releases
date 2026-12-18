@@ -1,0 +1,12 @@
+[Unit]
+Description=Takeoff Pal front-end cut check: make Neon cut-check reports for draft releases
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/TakeoffPal/cut-check/releases
+ExecStartPre=/usr/bin/git fetch -q origin main
+ExecStartPre=/usr/bin/git checkout -q -f --detach origin/main
+ExecStart=/usr/bin/python3 -IB .github/cut_check_pipeline.py %h/TakeoffPal/cut-check/releases %h/TakeoffPal/cut-check/estimator
+TimeoutStartSec=45min

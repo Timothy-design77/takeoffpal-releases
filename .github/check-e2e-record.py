@@ -71,8 +71,32 @@ def problems(tag, platform, installer, records):
     return out
 
 
+def cut_check(tag):
+    """Front-end cut check gate (Tim, Dec 18 2026 12:50 and 12:51 PM CT): every desktop release needs its proposal-only
+    cut-check report, cut-check/<tag>/cut-check.json and cut-check.md, for this build's Estimator commit. Unclear items
+    are listed for Tim and never block. Missing or invalid report: exit 1."""
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location('check_cut_check', Path(__file__).resolve().parent / 'check_cut_check.py')
+    check_cut_check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_cut_check)
+    for stream in (sys.stdout, sys.stderr):  # Windows legs: redirected stdout is cp1252, unclear items may not be
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+    temp = Path(os.environ.get('RUNNER_TEMP') or '.')
+    commit_file = temp / 'verified' / 'commit'
+    try:
+        commit = commit_file.read_text(encoding='utf-8').strip() if commit_file.is_file() else ''
+    except (OSError, UnicodeError):
+        commit = ''
+    os.environ['CUT_CHECK_SHIP'] = '1'  # Ship must know the previous Latest's Estimator commit (fail closed)
+    return check_cut_check.main([tag, commit, 'cut-check'])
+
+
 def main():
     tag, platform, installer, changed_file, records = sys.argv[1:]
+    if platform != 'web' and cut_check(tag):
+        return 1
     changed = Path(changed_file).read_text(encoding='utf-8').splitlines()
     if changed != ['ALL'] and not any(touched(p, platform) for p in changed):
         print(f'no front-end change for {platform}, record not required')

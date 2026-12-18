@@ -1,0 +1,128 @@
+{
+  "tag": "v5.2.2",
+  "candidate_commit": "b9cb776d6e760594b0bba73fddca261abbfee808",
+  "previous_commit": "49d89ecb9ab78ea975c29a2fd167f62bb2d4362f",
+  "protected_list_found": false,
+  "protected_features": [
+    "pop-out side panels for dual monitors",
+    "selected model name in chat"
+  ],
+  "schema_version": 1,
+  "model": "gemini-4-neon-xhigh",
+  "model_mode": "neon",
+  "generated_at": "2026-12-18T20:56:20Z",
+  "proposals_only": true,
+  "statement": "This check proposes cuts only and removes nothing.",
+  "proposals": [
+    {
+      "item": "Leftover update dots on Job pill and logo",
+      "where": "frontend/src/WorkspaceShell.tsx, frontend/src/LogoMenu.tsx",
+      "reason": "The new top-right Update now pill stays visible whenever an update is ready, even when a right-docked panel hides the logo (shifted by rightW), making the v5.1 s-update-dot on the Job pill and the update dot on the adjacent logo button (which still receives update) redundant.",
+      "verdict": "clearly_obsolete",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Duplicate Update now entries in logo and Job menus",
+      "where": "frontend/src/UpdatePill.tsx, frontend/src/WorkspaceShell.tsx, frontend/src/LogoMenu.tsx, frontend/src/App.tsx",
+      "reason": "Adding the persistent top-right Update now pill puts Update now in three places (the pill, the logo menu, and the Job pill menu), reversing the removed v5.1 no-pill note; because UpdateItem only renders Update anyway inside menus (when onDone is passed, for signed-feed updates waiting on AI), confirm with Tim whether to keep the pill and cut the menu duplicates after moving Update anyway, or drop the pill instead.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Local-only non-bug types in the Report dialog",
+      "where": "frontend/src/ReportHost.tsx, src/estimator/application/reports.py",
+      "reason": "Report's Bug type now uploads to Takeoff Pal as Report a bug to Takeoff Pal with receipts and retries, while the other three REPORT_TYPES (add, change, remove) remain local-only saves for internal ledger triage (scripts/reports_to_ledger.py) even though the submit button still reads Send; confirm with Tim whether to cut those local-only options from customer UI or upload them or relabel the button Save locally.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Overlapping Report, Send feedback, and Deep Diagnostics modes",
+      "where": "frontend/src/ReportHost.tsx",
+      "reason": "Now that Report's Bug mode submits a note and an optional off-by-default screenshot to Takeoff Pal's intake, it overlaps the separate Send feedback (note only) and Deep Diagnostics (note plus optional off-by-default blurred screenshot and diagnostics, with plan pages disabled) modes in the same dialog; confirm with Tim whether to consolidate them into one submission flow given the remaining diagnostics-bundle, blur, and retry differences.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Overlapping Component walk in Chat vs Review walk",
+      "where": "frontend/src/ComponentWalk.tsx, frontend/src/AgentChat.tsx, frontend/src/keymap.ts",
+      "reason": "Walk components adds a second step-through checklist inside Chat with All, Needs work, and Flags only tabs plus three new Walk shortcuts (J, K, Space), overlapping the existing Review walk (16 Walk shortcuts) and ChatFlags cards; its Check and Needs work ticks save only in local uiPrefs (estimator.component-walk.v1) and never update review_state, so confirm with Tim whether to keep both or cut or merge one.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Duplicate Close walk button in expanded component list",
+      "where": "frontend/src/ComponentWalk.tsx, frontend/src/component-walk.css",
+      "reason": "When the component walk list is expanded in a chat panel wider than 270px, both the header X button (aria-label Close walk) and the text Close walk button inside .walk-list appear at the same time; because .walk-close is only hidden at max-width 270px, cut the redundant button above 270px or keep the header X visible at all widths and remove the list button.",
+      "verdict": "clearly_obsolete",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Duplicate Start a job controls in no-job Chat panel",
+      "where": "frontend/src/App.tsx",
+      "reason": "With no job open, the new welcome Chat button (plus Ctrl+1 and Command Palette Chat) opens a Start a job panel that cannot send messages and repeats the same trade picker, Choose plans, and Open saved job buttons already on the welcome screen, adding only a pre-upload draft box; confirm with Tim whether to cut the duplicate welcome Chat entry and panel or fold the optional note box onto the welcome screen.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Redundant need a price chip when open items are listed",
+      "where": "frontend/src/ChatCards.tsx, frontend/src/priceState.ts",
+      "reason": "When totals.open_items is non-empty, totalState sets label to INCOMPLETE \u00b7 N open and need to open_items.length; unlike PricingPanel (Show list), ExportStep (Pricing open), and Checklist (open in Price), ChatCards still renders a second N need a price chip with that same count right beneath the label and routes it to the missing-price filter even when open items include missing labor or pending quotes, so confirm with Tim whether to cut or replace that chip when open_items is present.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Priced by quote category defaults in Settings",
+      "where": "frontend/src/SettingsSections.tsx, frontend/src/PricingPanel.tsx, src/estimator/application/http.py",
+      "reason": "New jobs now pass price_first true and prompt for supplier-quote packages after a bid check via the Possible supplier quote card (BidPackages) using Needs bid tags, while Settings keeps category-level Priced by quote toggles (now mainly for global overrides and older pre-price_first jobs) and PricingPanel keeps a Needs quote filter alongside Needs bid labels; confirm with Tim whether to keep or retire the category defaults and unify the wording.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Dormant Net area UI gated behind NET_AREA_OFFERED false",
+      "where": "frontend/src/libraryTakeoff.ts, frontend/src/PlanViewport.tsx, frontend/src/LibraryEditor.tsx, frontend/src/App.tsx",
+      "reason": "The new Net area controls in the Measure bar (toggle, Area name input, SF readout, Cutout, Save area, Undo cutout) and the SF unit option in LibraryEditor are compiled in behind a hardcoded NET_AREA_OFFERED false constant and cannot be reached in this build; confirm with Tim whether to keep them staged for a later release or cut the dormant UI until area takeoff ships while retaining display handling for existing SF or polygon records.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "New window command under the single-instance session lock",
+      "where": "frontend/src/App.tsx, src/estimator/application/http.py, src/estimator/application/launcher.py",
+      "reason": "_session_main now unconditionally takes an exclusive app_data/Estimator/session lock, focuses the existing window, and exits 0 on contention; because the /api/v1/window/new open_window helper is outside this diff, confirm with Tim whether New window (distinct from dual-monitor pop-out panels) launches a second _session_main sharing app_data and should be cut as superseded by single-instance launch or updated to bypass the lock.",
+      "verdict": "unclear",
+      "protected": true,
+      "needs_tim_yes": true,
+      "action": "proposal_only"
+    }
+  ],
+  "unclear_for_tim": [
+    "Duplicate Update now entries in logo and Job menus",
+    "Local-only non-bug types in the Report dialog",
+    "Overlapping Report, Send feedback, and Deep Diagnostics modes",
+    "Overlapping Component walk in Chat vs Review walk",
+    "Duplicate Start a job controls in no-job Chat panel",
+    "Redundant need a price chip when open items are listed",
+    "Priced by quote category defaults in Settings",
+    "Dormant Net area UI gated behind NET_AREA_OFFERED false",
+    "New window command under the single-instance session lock"
+  ]
+}

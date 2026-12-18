@@ -1,0 +1,70 @@
+name: Cut-check report
+# Every 15 minutes, from main only: opens and merges a PR for each report branch cut-check/<tag>-<candidate8>-<previous8>
+# that apartmentserver pushed. It merges only when the branch changes nothing except that tag's cut-check.json and
+# cut-check.md (regular files), main's .github/check_cut_check.py accepts the report, and the report matches a current
+# request on the cut-check-requests branch. Proposals, including unclear ones, never block.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency: cut-check-report
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check and merge each report branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          git fetch -q origin main '+refs/heads/cut-check/*:refs/remotes/origin/cut-check/*' || true
+          requests="$(git show origin/cut-check-requests:cut-check-requests.json 2> /dev/null || echo '[]')"
+          failed=0
+          for branch in $(git for-each-ref --format='%(refname:strip=4)' refs/remotes/origin/cut-check/); do
+            [[ "$branch" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}-[0-9a-f]{8}$ ]] || continue
+            ref="cut-check/$branch"
+            tag="$(echo "$branch" | cut -d- -f1)"
+            echo "== $ref"
+            head_sha="$(git rev-parse "origin/$ref")"
+            if ! entries="$(git diff --raw --no-renames "origin/main...origin/$ref")"; then
+              echo "::error::$ref cannot be compared with main"; failed=1; continue
+            fi
+            bad="$(printf '%s\n' "$entries" | awk -v a="cut-check/$tag/cut-check.json" -v b="cut-check/$tag/cut-check.md" \
+              'NF && !(($1 == ":100644" || $1 == ":000000") && $2 == "100644" && ($5 == "A" || $5 == "M") && ($6 == a || $6 == b))')"
+            if [ -n "$bad" ]; then
+              echo "::error::$ref changes something other than the two report files for $tag"; echo "$bad"; failed=1; continue
+            fi
+            check="$(mktemp -d)"
+            mkdir -p "$check/cut-check/$tag"
+            git show "origin/$ref:cut-check/$tag/cut-check.json" > "$check/cut-check/$tag/cut-check.json" || { failed=1; continue; }
+            git show "origin/$ref:cut-check/$tag/cut-check.md" > "$check/cut-check/$tag/cut-check.md" || { failed=1; continue; }
+            read -r candidate previous < <(python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); print(r["candidate_commit"], r["previous_commit"])' "$check/cut-check/$tag/cut-check.json") || { failed=1; continue; }
+            if ! printf '%s' "$requests" | python3 -I -c 'import json, sys; t, c, p = sys.argv[1:4]; sys.exit(0 if any(r.get("tag") == t and r.get("candidate_commit") == c and r.get("previous_commit") == p for r in json.load(sys.stdin)) else 1)' "$tag" "$candidate" "$previous"; then
+              echo "$ref does not match a current request; skipped"; continue
+            fi
+            if ! python3 -I .github/check_cut_check.py "$tag" "$candidate" "$check/cut-check"; then failed=1; continue; fi
+            if git cat-file -e "origin/main:cut-check/$tag/cut-check.json" 2> /dev/null && \
+               git diff --quiet "origin/main" "origin/$ref" -- "cut-check/$tag"; then
+              echo "already on main"; continue
+            fi
+            pr="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$ref" --base main --state open --json number --jq '.[0].number // empty')"
+            if [ -z "$pr" ]; then
+              gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$ref" --title "Cut-check report for $tag" \
+                --body 'Automatic front-end cut-check report (proposals only; nothing is removed).' || { failed=1; continue; }
+              pr="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$ref" --base main --state open --json number --jq '.[0].number')"
+            fi
+            gh pr merge "$pr" -R "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$head_sha" || failed=1
+          done
+          exit $failed

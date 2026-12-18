@@ -8,6 +8,7 @@ a macOS release whose range touches frontend/ with no record is refused. Then ea
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,9 @@ class E2ERecord(unittest.TestCase):
         self.checkout = self.root / 'checkout'
         (self.checkout / '.github').mkdir(parents=True)
         shutil.copy(REPO / '.github/check-e2e-record.py', self.checkout / '.github')
+        for extra in ('check_cut_check.py',):  # the front-end cut check gate runs inside the E2E step
+            if (REPO / '.github' / extra).is_file():
+                shutil.copy(REPO / '.github' / extra, self.checkout / '.github')
         self.git('init', '-q')
         self.git('commit', '-q', '--allow-empty', '-m', 'last Latest')
         self.prev = self.git('rev-parse', 'HEAD')
@@ -73,6 +77,22 @@ class E2ERecord(unittest.TestCase):
         (folder / 'macos.json').write_text(json.dumps(record))
         return folder
 
+    def write_cut_report(self, commit, prev, **changes):
+        """A valid proposal-only front-end cut check report for this build (check_cut_check.py)."""
+        folder = self.checkout / 'cut-check/v5.3.0'
+        folder.mkdir(parents=True, exist_ok=True)
+        report = {'schema_version': 1, 'tag': 'v5.3.0', 'candidate_commit': commit,
+                  'previous_commit': prev if re.fullmatch('[0-9a-f]{40}', prev or '') else 'b' * 40,
+                  'model': 'gemini-4-neon-xhigh', 'model_mode': 'neon', 'generated_at': '2026-12-18T18:00:00Z',
+                  'protected_list_found': False,
+                  'protected_features': ['pop-out side panels for dual monitors', 'selected model name in chat'],
+                  'proposals_only': True, 'statement': 'This check proposes cuts only and removes nothing.',
+                  'proposals': [], 'unclear_for_tim': []}
+        report.update(changes)
+        (folder / 'cut-check.json').write_text(json.dumps(report))
+        (folder / 'cut-check.md').write_text('# Front-end cut check for v5.3.0\n')
+        return folder
+
     def ship(self, label, expected, new, prev=None, runner_os='macOS'):
         """new: the commit in the build's own build-manifest.json (None: no manifest)."""
         prev_file = self.root / 'prev'  # the download step's read of the last Latest's tag ('' : no commit there)
@@ -84,8 +104,11 @@ class E2ERecord(unittest.TestCase):
             build = self.root / 'gate/squashfs-root'
             build.mkdir(parents=True)
             (build / 'build-manifest.json').write_text(json.dumps({'source_commit': new, 'files': {}}))
+        if new is not None and getattr(self, 'cut_report', True):
+            self.write_cut_report(new, prev='' if prev == '' else (self.prev if prev is None else prev))
         env = {**os.environ, 'TAG': 'v5.3.0', 'RUNNER_OS': runner_os, 'RUNNER_TEMP': str(self.root),
-               'PYTHON': sys.executable, 'INSTALLER': self.installer.name}
+               'PYTHON': sys.executable, 'INSTALLER': self.installer.name,
+               'GITHUB_REPOSITORY': 'Timothy-design77/no-such-repo-for-tests'}
         result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', BODY], cwd=self.checkout, env=env,
                                 capture_output=True, text=True)
         out = result.stdout + result.stderr

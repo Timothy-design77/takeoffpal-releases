@@ -1,0 +1,118 @@
+name: Cut-check requests
+# Lists draft releases tagged vX.Y.Z whose front-end cut-check report is missing or out of date on main, because draft
+# releases and their files are not publicly readable and apartmentserver has no GitHub token. It reads each draft's
+# Estimator commit from the draft's Linux AppImage, reads the previous Latest's Estimator commit the same way Ship does,
+# and writes cut-check-requests.json to the cut-check-requests branch: [{tag, candidate_commit, previous_commit}].
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: cut-check-requests
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      requests: ${{ steps.list.outputs.requests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the draft and Latest Linux AppImages
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          mkdir -p "$RUNNER_TEMP/images"
+          python3 -I - "$RUNNER_TEMP/releases.json" <<'PY' > "$RUNNER_TEMP/drafts.txt"
+          import json, re, sys
+          for page in json.load(open(sys.argv[1])):
+              for r in page:
+                  tag = r.get('tag_name') or ''
+                  if r['draft'] and re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+                      asset = next((a for a in r['assets'] if a['name'] == 'TakeoffPal-Linux-x86_64.AppImage'), None)
+                      if asset:
+                          print(tag, asset['id'])
+          PY
+          while read -r tag id; do
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              > "$RUNNER_TEMP/images/$tag.AppImage" || rm -f "$RUNNER_TEMP/images/$tag.AppImage"
+          done < "$RUNNER_TEMP/drafts.txt"
+          curl -fsSL -o "$RUNNER_TEMP/images/latest.AppImage" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/TakeoffPal-Linux-x86_64.AppImage" || true
+      - name: Work out which drafts need a report
+        id: list
+        run: |
+          set -euo pipefail
+          git fetch -q origin '+refs/tags/*:refs/tags/*' || true
+          previous=''
+          published="$(curl -fsSL "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])' || true)"
+          if [ -n "$published" ] && [ "$(git cat-file -t "refs/tags/$published" 2> /dev/null)" = tag ]; then
+            previous="$(git cat-file -p "refs/tags/$published" | sed -n 's/^Estimator \([0-9a-f]\{40\}\)$/\1/p' | head -n 1)"
+          fi
+          if [ -z "$previous" ] && [ -f "$RUNNER_TEMP/images/latest.AppImage" ]; then
+            previous="$(python3 -I -c 'import sys; sys.path.insert(0, ".github"); import check_cut_check as c; print(c.manifest_commit(sys.argv[1]))' "$RUNNER_TEMP/images/latest.AppImage")"
+          fi
+          python3 -I - "$RUNNER_TEMP" "$previous" > "$RUNNER_TEMP/requests.json" <<'PY'
+          import json, os, re, subprocess, sys
+          sys.path.insert(0, '.github')
+          import check_cut_check as c
+          temp, previous = sys.argv[1], sys.argv[2]
+          out = []
+          for name in sorted(os.listdir(os.path.join(temp, 'images'))):
+              tag = name[:-len('.AppImage')]
+              if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+                  continue
+              candidate = c.manifest_commit(os.path.join(temp, 'images', name))
+              have = subprocess.run(['git', 'show', f'origin/main:cut-check/{tag}/cut-check.json'],
+                                    capture_output=True, text=True)
+              try:
+                  report = json.loads(have.stdout) if have.returncode == 0 else {}
+              except ValueError:
+                  report = {}
+              if candidate and previous and report.get('candidate_commit') == candidate \
+                      and report.get('previous_commit') == previous:
+                  continue
+              out.append({'tag': tag, 'candidate_commit': candidate, 'previous_commit': previous})
+          print(json.dumps(out, indent=2))
+          PY
+          cat "$RUNNER_TEMP/requests.json"
+          echo "requests=$(jq -c . "$RUNNER_TEMP/requests.json")" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Update the cut-check-requests branch
+        env:
+          REQUESTS: ${{ needs.list.outputs.requests }}
+        run: |
+          set -euo pipefail
+          git config user.name 'Takeoff Pal cut check'
+          git config user.email 'cut-check@localhost'
+          if git ls-remote --exit-code origin refs/heads/cut-check-requests > /dev/null; then
+            git fetch -q origin cut-check-requests
+            git checkout -q -B cut-check-requests FETCH_HEAD
+          else
+            git checkout -q --orphan cut-check-requests
+            git rm -rfq . || true
+          fi
+          printf '%s\n' "$REQUESTS" | jq . > cut-check-requests.json
+          git add cut-check-requests.json
+          git diff --cached --quiet || git commit -q -m 'Cut-check requests'
+          git push -q origin cut-check-requests

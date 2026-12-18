@@ -1,0 +1,17 @@
+name: Front-end cut check tests
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Test cut check with a local stub model
+        run: uv run -q --no-project --with pyyaml==6.0.2 python -IB -m unittest discover -s .github/tests -p 'test_cut_check.py'
