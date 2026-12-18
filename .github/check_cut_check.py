@@ -92,6 +92,49 @@ def validate(report, tag, candidate):
     return unclear
 
 
+def previous_from_latest_installer():
+    """Estimator commit of the current Latest release, from its published Linux AppImage's build-manifest.json.
+    Used when Latest's tag carries no 'Estimator <sha>' line (v5.2.0 and earlier). Returns '' if unresolvable."""
+    import shutil
+    import struct
+    import subprocess
+    import tempfile
+    import urllib.request
+    sevenzip = shutil.which('7z') or shutil.which('7zz')
+    unsquashfs = None if sevenzip else shutil.which('unsquashfs')
+    if not (sevenzip or unsquashfs):
+        return ''
+    try:
+        repo = os.environ.get('GITHUB_REPOSITORY') or 'Timothy-design77/takeoffpal-releases'
+        url = f'https://github.com/{repo}/releases/latest/download/TakeoffPal-Linux-x86_64.AppImage'
+        with tempfile.TemporaryDirectory(dir=os.environ.get('RUNNER_TEMP') or None) as tmp:
+            image = Path(tmp) / 'latest.AppImage'
+            with urllib.request.urlopen(url, timeout=300) as response, image.open('wb') as out:
+                shutil.copyfileobj(response, out)
+            data = image.read_bytes()
+            i = -1
+            while True:
+                i = data.find(b'hsqs', i + 1)
+                if i < 0:
+                    return ''
+                if struct.unpack_from('<H', data, i + 28)[0] != 4:
+                    continue
+                fs = Path(tmp) / 'fs.squashfs'
+                fs.write_bytes(data[i:])
+                if sevenzip:
+                    subprocess.run([sevenzip, 'x', '-y', f'-o{tmp}', str(fs), 'build-manifest.json'],
+                                   capture_output=True, timeout=300)
+                else:
+                    subprocess.run([unsquashfs, '-q', '-f', '-d', tmp, str(fs), 'build-manifest.json'],
+                                   capture_output=True, timeout=300)
+                manifest = Path(tmp) / 'build-manifest.json'
+                if manifest.is_file():
+                    commit = str(strict_json(manifest.read_text(encoding='utf-8')).get('source_commit', ''))
+                    return commit if re.fullmatch('[0-9a-f]{40}', commit) else ''
+    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError):
+        return ''
+
+
 def main(args):
     try:
         require(len(args) == 3, 'expected tag, candidate commit and records directory')
@@ -108,8 +151,11 @@ def main(args):
         if os.environ.get('RUNNER_TEMP'):
             prev = Path(os.environ['RUNNER_TEMP']) / 'prev'
             previous = prev.read_text(encoding='utf-8').strip() if prev.exists() else ''
+            if not previous and os.environ.get('CUT_CHECK_SHIP') == '1':
+                # Latest tag without an Estimator line (v5.2.0): read the commit from its published installer.
+                previous = previous_from_latest_installer()
             if os.environ.get('CUT_CHECK_SHIP') == '1':
-                require(previous, 'previous Latest Estimator commit unknown (no Estimator line on its tag)')
+                require(previous, 'previous Latest Estimator commit unknown (no tag line and installer unreadable)')
             require(not previous or previous == report['previous_commit'], 'wrong previous Latest commit')
     except (OSError, UnicodeError):
         print('::error::Cannot read UTF-8 cut-check report')

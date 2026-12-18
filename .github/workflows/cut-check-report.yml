@@ -1,0 +1,55 @@
+name: Cut-check report
+# Opens and merges the PR for each cut-check report that apartmentserver pushes to a branch cut-check/vX.Y.Z.
+# It merges only when the branch changes nothing except cut-check/<tag>/, and .github/check_cut_check.py accepts
+# the report for that tag. Proposals, including unclear ones, never block. Runs on the push and every 15 minutes,
+# so a branch whose PR did not merge is retried.
+on:
+  push:
+    branches: ['cut-check/v*']
+  schedule:
+    - cron: '*/15 * * * *'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check and merge each report branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch -q origin main '+refs/heads/cut-check/v*:refs/remotes/origin/cut-check/v*' || true
+          failed=0
+          for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin/cut-check/); do
+            tag="$ref"
+            if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then continue; fi
+            branch="cut-check/$tag"
+            echo "== $branch"
+            if git diff --quiet "origin/main...origin/$branch" -- "cut-check/$tag"; then
+              echo "already on main"; git push -q origin --delete "$branch" || true; continue
+            fi
+            changed="$(git diff --name-only "origin/main...origin/$branch" | grep -v "^cut-check/$tag/" || true)"
+            if [ -n "$changed" ]; then
+              echo "::error::$branch changes files outside cut-check/$tag"; echo "$changed"; failed=1; continue
+            fi
+            git checkout -q --detach "origin/$branch"
+            candidate="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["candidate_commit"])' "cut-check/$tag/cut-check.json")"
+            if ! python3 -I .github/check_cut_check.py "$tag" "$candidate" cut-check; then failed=1; continue; fi
+            pr="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+            if [ -z "$pr" ]; then
+              gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" --title "Cut-check report for $tag" \
+                --body 'Automatic front-end cut-check report (proposals only; nothing is removed).'
+              pr="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number')"
+            fi
+            gh pr merge "$pr" -R "$GITHUB_REPOSITORY" --squash --delete-branch || failed=1
+          done
+          exit $failed

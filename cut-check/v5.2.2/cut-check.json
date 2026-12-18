@@ -1,0 +1,99 @@
+{
+  "tag": "v5.2.2",
+  "candidate_commit": "ecc73a11f8effebc334ba2c98dad38c791d3f37e",
+  "previous_commit": "49d89ecb9ab78ea975c29a2fd167f62bb2d4362f",
+  "protected_list_found": false,
+  "protected_features": [
+    "pop-out side panels for dual monitors",
+    "selected model name in chat"
+  ],
+  "schema_version": 1,
+  "model": "gemini-4-neon-xhigh",
+  "model_mode": "neon",
+  "generated_at": "2026-12-18T20:29:38Z",
+  "proposals_only": true,
+  "statement": "This check proposes cuts only and removes nothing.",
+  "proposals": [
+    {
+      "item": "Job pill update dot",
+      "where": "frontend/src/WorkspaceShell.tsx (Job pill)",
+      "reason": "WorkspaceShell.tsx now shows a primary Update now pill in the top-right corner whenever an update is ready, including when a panel is docked on the right (hidden={logoHidden&&!update}, offset by rightW+MARGIN). The fallback s-update-dot on the Job pill when logoHidden&&update only existed because hiding the logo previously hid the only update indicator.",
+      "verdict": "clearly_obsolete",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Duplicate Update now menu entries and logo dot",
+      "where": "frontend/src/WorkspaceShell.tsx, frontend/src/UpdatePill.tsx, LogoMenu, and Job pill menu",
+      "reason": "With the new always-visible top-right Update now pill (including on the bare start screen and when logoHidden is true), passing update into LogoMenu and keeping Update now in the logo and Job pill menus duplicates the action in multiple places. Unclear because Update anyway (while waiting on AI for non-v installed updates) currently renders only inside menus (when onDone is passed), LogoMenu.tsx and the Job pill menu are outside this diff, and removed comments note an earlier v5.1 decision against an Update pill; Tim should confirm whether to cut the duplicate menu entries and logo dot (moving Update anyway if still needed) or remove the new pill.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "New window action",
+      "where": "App menu and shortcut (frontend/src/App.tsx, frontend/src/api.ts, src/estimator/application/http.py /api/v1/window/new, src/estimator/application/launcher.py)",
+      "reason": "launcher.py _session_main now unconditionally takes an exclusive app_data/Estimator/session lock across jobs and exits after touching focus when another instance is running. Because /api/v1/window/new is documented as opening another window with its own session and launcher.py lists --new-window, New window likely now only refocuses the existing window instead of opening a second one; the open_window callback is outside this diff, so Tim should confirm whether single-instance supersedes New window (leaving in-session panel pop-outs untouched) or --new-window should be exempted.",
+      "verdict": "unclear",
+      "protected": true,
+      "needs_tim_yes": true,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Disabled Net area and SF authoring UI",
+      "where": "frontend/src/libraryTakeoff.ts, frontend/src/PlanViewport.tsx (Measure bar), frontend/src/LibraryEditor.tsx, and frontend/src/App.tsx",
+      "reason": "NET_AREA_OFFERED is hardcoded to false, leaving the Measure bar Net area toggle, Area name input, Net area readout, Cutout, Undo cutout, Save area buttons, Area outline overlay, and LibraryEditor SF unit button unreachable in v5.2.2 (while App.tsx pickUp silently ignores SF marks; read and guard paths in PlanMarks.tsx, MeasurementEditor.tsx, PartsBar.tsx, and partSearch.ts remain active for existing polygon or SF records). Tim should confirm whether to keep this dark-launched authoring UI staged for a later release or cut it from this build.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Welcome-state Chat Start a job form",
+      "where": "frontend/src/App.tsx (empty-state Chat panel and welcome Chat button)",
+      "reason": "With no job open, the new welcome Chat button (plus Ctrl+1, logo menu, and Command Palette) opens a Start a job panel that duplicates the welcome New job screen's trade picker, Choose plans, and Open saved job buttons (omitting Recent jobs and FirstRunChecklist, and adding only a Message draft box where Enter opens the plan picker rather than starting a live chat). Tim should confirm whether to cut the duplicate Start a job Chat panel and welcome Chat button (optionally moving the optional message field onto New job) or replace the separate New job form.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "In-chat Component walk",
+      "where": "frontend/src/ComponentWalk.tsx, frontend/src/AgentChat.tsx, and frontend/src/keymap.ts",
+      "reason": "Adds a second step-through walk inside Chat (via the Walk components button and a chat-text intercept for 'walk components') with All, Needs work, and Flags only filters, Check and Needs work marks stored only in uiPrefs (never updating the job's review_state or export readiness), and three more shortcuts (J, K, Space) in the existing Walk keymap group. It overlaps with the existing Review walk (and Flags only overlaps with ChatFlags in the same panel), though it also steps through assemblies, child parts, and unused legend symbols; Tim should confirm whether to keep it, merge it into Review's saved state, or cut it.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Local-only non-bug report types",
+      "where": "frontend/src/ReportHost.tsx (ReportDialog) and frontend/src/report.ts",
+      "reason": "In ReportDialog's report mode, Bug now uploads to Takeoff Pal with launch and online retry and switches the heading to Report a bug to Takeoff Pal, whereas the three non-bug request types (add, change, and remove per src/estimator/application/reports.py, originally for local triage via scripts/reports_to_ledger.py) only save locally and are never sent even though the primary button still reads Send. Tim should confirm whether to cut those three local-only options or wire them to upload.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    },
+    {
+      "item": "Separate Report, Send feedback, and Deep Diagnostics modes",
+      "where": "frontend/src/ReportHost.tsx (ReportDialog)",
+      "reason": "Because Report (Bug) now defaults Include screenshot to off and uploads directly to Takeoff Pal's intake, and Deep Diagnostics already offers no plan pages (plans = false), ReportDialog maintains three overlapping submission modes: Report (optional annotated screenshot and offline retry, no diagnostics zip), Send feedback (diagnostics zip, no screenshot), and Deep Diagnostics (diagnostics zip and optional blurred screenshot). Entry-point callers are outside this diff; Tim should confirm whether to consolidate them into one dialog with optional screenshot and diagnostics controls and cut the extra modes.",
+      "verdict": "unclear",
+      "protected": false,
+      "needs_tim_yes": false,
+      "action": "proposal_only"
+    }
+  ],
+  "unclear_for_tim": [
+    "Duplicate Update now menu entries and logo dot",
+    "New window action",
+    "Disabled Net area and SF authoring UI",
+    "Welcome-state Chat Start a job form",
+    "In-chat Component walk",
+    "Local-only non-bug report types",
+    "Separate Report, Send feedback, and Deep Diagnostics modes"
+  ]
+}

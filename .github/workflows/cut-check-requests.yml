@@ -1,0 +1,91 @@
+name: Cut-check requests
+# Lists draft releases tagged vX.Y.Z that still need a front-end cut-check report, because draft releases and their
+# files are not publicly readable and apartmentserver has no GitHub token. For each one it reads the Estimator commit
+# from the draft's Linux AppImage and writes cut-check-requests.json to the cut-check-requests branch:
+# [{tag, candidate_commit}]. It reads releases and writes only that branch.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: cut-check-requests
+
+jobs:
+  requests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: List drafts tagged vX.Y.Z that need a report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q p7zip-full >/dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          python3 -I - "$RUNNER_TEMP/releases.json" > "$RUNNER_TEMP/requests.json" <<'PY'
+          import json, os, re, shutil, struct, subprocess, sys
+          repo = os.environ['GITHUB_REPOSITORY']
+
+          def manifest_commit(release_id):
+              image = os.path.join(os.environ['RUNNER_TEMP'], 'draft.AppImage')
+              with open(image, 'wb') as out:
+                  subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream',
+                                  f'repos/{repo}/releases/assets/{release_id}'], stdout=out, check=True)
+              data = open(image, 'rb').read()
+              i = -1
+              while True:
+                  i = data.find(b'hsqs', i + 1)
+                  if i < 0:
+                      return ''
+                  if struct.unpack_from('<H', data, i + 28)[0] != 4:
+                      continue
+                  work = os.path.join(os.environ['RUNNER_TEMP'], 'draft-fs')
+                  shutil.rmtree(work, ignore_errors=True)
+                  fs = image + '.squashfs'
+                  open(fs, 'wb').write(data[i:])
+                  subprocess.run(['7z', 'x', '-y', f'-o{work}', fs, 'build-manifest.json'], capture_output=True)
+                  manifest = os.path.join(work, 'build-manifest.json')
+                  if os.path.isfile(manifest):
+                      commit = str(json.load(open(manifest)).get('source_commit', ''))
+                      return commit if re.fullmatch('[0-9a-f]{40}', commit) else ''
+
+          releases = [r for page in json.load(open(sys.argv[1])) for r in page]
+          out = []
+          for r in releases:
+              tag = r['tag_name']
+              if not r['draft'] or not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+                  continue
+              asset = next((a for a in r['assets'] if a['name'] == 'TakeoffPal-Linux-x86_64.AppImage'), None)
+              if not asset:
+                  continue
+              candidate = manifest_commit(asset['id'])
+              have = subprocess.run(['git', 'show', f'origin/main:cut-check/{tag}/cut-check.json'],
+                                    capture_output=True, text=True)
+              if have.returncode == 0 and candidate and json.loads(have.stdout).get('candidate_commit') == candidate:
+                  continue
+              out.append({'tag': tag, 'candidate_commit': candidate})
+          print(json.dumps(out, indent=2))
+          PY
+          cat "$RUNNER_TEMP/requests.json"
+      - name: Update the cut-check-requests branch
+        run: |
+          set -euo pipefail
+          git config user.name 'Takeoff Pal cut check'
+          git config user.email 'cut-check@localhost'
+          if git fetch -q origin cut-check-requests; then
+            git checkout -q -B cut-check-requests FETCH_HEAD
+          else
+            git checkout -q --orphan cut-check-requests
+            git rm -rfq . || true
+          fi
+          cp "$RUNNER_TEMP/requests.json" cut-check-requests.json
+          git add cut-check-requests.json
+          git diff --cached --quiet || git commit -q -m 'Cut-check requests'
+          git push -q origin cut-check-requests

@@ -1,0 +1,7 @@
+[Unit]
+Description=Takeoff Pal front-end cut check: make Neon cut-check reports for draft releases
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/TakeoffPal/cut-check/releases
+ExecStart=/usr/bin/python3 -IB .github/cut_check_pipeline.py %h/TakeoffPal/cut-check/releases %h/TakeoffPal/cut-check/estimator

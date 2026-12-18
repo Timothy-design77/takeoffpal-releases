@@ -11,32 +11,18 @@ List anything unclear for Tim. Unclear items never block Ship.
 **Any removal of a protected feature needs Tim’s explicit yes**, even if Neon calls it
 clearly obsolete. A report or passing gate never constitutes approval.
 
-## Before Ship
+## Automatic, no manual step
 
-1. On apartmentserver, use a trusted checkout of the release repo as tim. Operator automation
-   can run this step there over SSH. Use an Estimator checkout containing both full commits.
-   Read `CANDIDATE` from the draft installer’s `build-manifest.json` field `source_commit`.
-   Read `PREVIOUS` from the `Estimator <40 hex characters>` annotation on the previous Latest
-   release tag in the release repo. Use the public draft tag, for example `TAG=v5.2.2`.
-   Stop if either commit is unknown. Rerun if Latest or the candidate changes.
-2. From the release repo root, with `ESTIMATOR` set to the Estimator checkout, run
-
-   ```sh
-   python3 -IB .github/cut_check.py "$TAG" "$ESTIMATOR" "$CANDIDATE" "$PREVIOUS" &&
-   python3 -I .github/check_cut_check.py "$TAG" "$CANDIDATE" cut-check
-   ```
-
-3. Check both files for accuracy and sensitive information before publication. Review any
-   possible protected-feature matches, including paraphrases. The release operator submits
-   **only** `cut-check/<tag>/cut-check.json` and `cut-check/<tag>/cut-check.md` in a record PR
-   to the release repo. Merge that PR before manual Ship or before the draft is eligible for
-   auto-publish. A later report alone might not cause an automatic retry.
-4. Ship's fresh-install E2E record step (.github/check-e2e-record.py, run on every platform leg) first runs
-   .github/check_cut_check.py for desktop releases, so ship.yml itself is unchanged. It checks the committed files for this tag and exact Estimator commit on every platform.
-   When Ship has the previous Latest annotation, it also compares the recorded baseline.
-   Missing or invalid evidence blocks publication. JSON records the proposals and the
-   `unclear_for_tim` list. The Markdown is for review. A failed model or parse writes no
-   new record. Never reuse an earlier report after a failed run.
+1. cut-check-requests.yml runs every 15 minutes. It lists draft releases tagged vX.Y.Z that have no
+   report on main and writes them, with the Estimator commit named in the draft, to
+   cut-check-requests.json on the cut-check-requests branch.
+2. The systemd user timer takeoffpal-cut-check.timer on apartmentserver runs
+   .github/cut_check_pipeline.py as tim. For each request it finds the previous Latest's Estimator commit
+   (its tag's Estimator line, or its published Linux AppImage build-manifest.json), runs
+   cut_check.py, and pushes branch cut-check/<tag> with only the two report files.
+3. cut-check-report.yml opens a PR for that branch and merges it when the branch changes only those two
+   files and check_cut_check.py accepts the report.
+4. Ship's fresh-install E2E record step runs check_cut_check.py on every platform leg before publish.
 
 ## How the review runs
 
@@ -45,14 +31,13 @@ plus site media and bundled legal text. The private input has a candidate UI inv
 changed paths, protected names and a diff including deletions. An empty UI diff still goes
 to Neon. No app checkout or release credentials are passed to the model.
 
-By default tim runs the checked-in `.github/tier_runner/cut-check-run` script via
-`sudo -n -H -u tpreview -- /bin/bash -c`. Only use trusted release code. A separate root-owned
-executable at `/usr/local/libexec/cut-check-run` can be selected with `--installed-runner`.
-It accepts no arguments and reads the private input on stdin. Both paths use a private
-temporary directory, a clean environment and the tier runner’s Neon plan flags.
-The Estimator-only runner and its fixed review command cannot generate this report from
-release-repo Actions. PR CI runs local tests with a stub. `CUT_CHECK_MODEL_CMD` is for tests
-only. It marks the result `model_mode=test`, which Ship rejects.
+cut_check.py runs agy with --model gemini-4-neon-xhigh --mode plan as the signed-in apartmentserver
+user tim, the same way the other Neon reviews run, with read-only permissions (it may only read
+changes.diff). PR CI runs local tests with a stub. CUT_CHECK_MODEL_CMD is for tests only. It marks the
+result model_mode=test, which Ship rejects.
+
+When Ship cannot read the previous Latest's Estimator commit from its tag (v5.2.0 and earlier), it reads it
+from that release's published Linux AppImage. If neither works, Ship blocks.
 
 ## Protected features
 
