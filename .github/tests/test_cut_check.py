@@ -416,9 +416,14 @@ class Pipeline(unittest.TestCase):
         self.remote = self.root / 'remote.git'
         self.git(self.root, 'init', '-q', '--bare', '-b', 'main', str(self.remote))
         self.rel = self.root / 'rel'
-        self.git(self.root, 'clone', '-q', str(HERE.parent), str(self.rel))
-        self.git(self.rel, 'remote', 'set-url', 'origin', str(self.remote))
-        self.git(self.rel, 'push', '-q', 'origin', 'HEAD:main')
+        # Copy the working files instead of cloning: CI checks out a shallow merge commit.
+        self.rel.mkdir()
+        shutil.copytree(HERE, self.rel / '.github', ignore=shutil.ignore_patterns('__pycache__'))
+        self.git(self.rel, 'init', '-q', '-b', 'main')
+        self.git(self.rel, 'add', '.')
+        self.git(self.rel, 'commit', '-qm', 'releases fixture')
+        self.git(self.rel, 'remote', 'add', 'origin', str(self.remote))
+        self.git(self.rel, 'push', '-q', 'origin', 'HEAD:refs/heads/main')
         self.git(self.rel, 'checkout', '-q', '--orphan', 'cut-check-requests')
         self.git(self.rel, 'rm', '-rfq', '.')
         (self.rel / 'cut-check-requests.json').write_text(json.dumps([{'tag': TAG, 'candidate_commit': self.new}]))
