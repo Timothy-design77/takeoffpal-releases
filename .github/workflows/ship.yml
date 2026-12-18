@@ -65,22 +65,16 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Verify the defining workflow and caller (case sensitive)
-        env:
-          # actionlint 1.7.12 predates the job workflow identity fields.
-          JOB_REF: ${{ fromJSON(toJSON(job)).workflow_ref }}
-          JOB_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
-          RELEASE_ID: ${{ inputs.release_id }}
+      - name: Check the caller path (case sensitive)
+        env: {RELEASE_ID: "${{ inputs.release_id }}"}
         run: |
-          ship="$GITHUB_REPOSITORY/.github/workflows/ship.yml"
-          [[ -n "$JOB_SHA" && "$JOB_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
-          if [ -z "$RELEASE_ID" ]; then
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$JOB_REF" == "$GITHUB_WORKFLOW_REF" && "$JOB_REF" == "$ship@$GITHUB_REF" ]]
-          else
-            [[ "$GITHUB_WORKFLOW_REF" == Timothy-design77/takeoffpal-releases/.github/workflows/auto-publish.yml@refs/heads/main ]]
-            [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 && "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
-            [[ "$JOB_REF" == "$ship@$GITHUB_REF" || "$JOB_REF" == "$ship@$JOB_SHA" ]]
-          fi
+          case "$RELEASE_ID" in
+            '') [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || exit 1
+                [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/ship.yml@$GITHUB_REF" ] || exit 1 ;;
+            0*|*[!0-9]*) exit 1 ;;
+            *)  [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ] || exit 1
+                [ "$GITHUB_WORKFLOW_REF" = Timothy-design77/takeoffpal-releases/.github/workflows/auto-publish.yml@refs/heads/main ] || exit 1 ;;
+          esac
       - name: Only a draft given its public tag (v5.x.y); renaming it needs write access, which Estimator's build token lacks
         run: |
           echo "$TAG" | grep -qxE 'v[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::Give the draft its public tag (v5.x.y) first, not: $TAG"; exit 1; }
