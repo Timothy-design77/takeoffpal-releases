@@ -41,6 +41,10 @@ e2e/v5.3.0/macos-download.png ...
 - `plan_upload`: a real plan PDF through the real file picker, from a folder the app was not started from.
 - `save_reopen`: save a job, quit, reopen the app and the job.
 
+For automatic Ship, include `"screenshot_sha256"` beside each `"screenshot"` with the lowercase SHA-256 of that
+file. Only `Timothy-design77` is an established tester. Tim must author the record, open the PR into `main` and
+merge it himself. Use a verified commit by Tim or GitHub's verified web flow. The manual Ship format above still works.
+
 ## The website (`web`)
 
 A pull request into Estimator's `site/legal-pages-live` (what Vercel serves as takeoffpal.com) that changes what a

@@ -333,6 +333,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: read  # introducing PR for each hands-on record
     env:
       GH_TOKEN: ${{ github.token }}
       FRESH: ${{ needs.reverify.outputs.fresh }}
@@ -347,3 +348,25 @@ jobs:
       - name: Push the release tag and publish the draft as Latest
         env: *tag-env
         run: *tag-and-publish
+
+  cleanup:
+    needs: [reverify, finish]
+    if: >-
+      always() && inputs.approval != '' && github.actor == 'github-actions[bot]' &&
+      needs.reverify.result == 'success' && (needs.finish.result == 'failure' || needs.finish.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ship
+    permissions:
+      contents: write  # read the private draft before removing an unpublished tag
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Remove only this automatic Ship's unpublished tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FRESH: ${{ needs.reverify.outputs.fresh }}
+          APPROVAL: ${{ inputs.approval }}
+          DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+        run: python3 -I .github/automatic_ship.py cleanup

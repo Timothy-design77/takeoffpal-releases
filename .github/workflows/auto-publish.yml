@@ -85,6 +85,7 @@ jobs:
     permissions:
       actions: write
       contents: write  # final draft re-read
+      pull-requests: read  # introducing PR for each hands-on record
       statuses: write
     steps:
       - uses: actions/checkout@v4

@@ -13,10 +13,11 @@ from estimator_gate import History
 from recovery import ready
 from release_common import (BOT, Blocked, FEED, HERE, INSTALLERS, RELEASES, SHA, TAG, all_items, annotation, api, assets,
                             authorized_commit, digest, file_digest, jobs, main, mark, markers, notice, output, production,
-                            published, require, run, summary, version)
+                            published, require, run, summary, version, workflow_run)
 
 checker = importlib.import_module('check-e2e-record')
 FOLDED_VERSION = 'v5.2.1'
+TESTER = 'Timothy-design77'
 
 
 def candidate(releases, latest):
@@ -77,6 +78,15 @@ def manifest(setup):
     return sha
 
 
+def reports_failure(value):
+    if isinstance(value, dict):
+        return (value.get('used_workarounds') is True or value.get('failed') is True
+                or value.get('result') is False or any(reports_failure(v) for v in value.values()))
+    if isinstance(value, list):
+        return any(reports_failure(v) for v in value)
+    return isinstance(value, str) and re.search(r'\bfail(?:ed|ure|s|ing)?\b', value, re.I) is not None
+
+
 def record(tag, platform, installer, records, seen=None):
     """Use live Ship's checker and bind retries to the actual record and its screenshots."""
     from PIL import Image
@@ -85,27 +95,35 @@ def record(tag, platform, installer, records, seen=None):
     path = folder / f'{platform}.json'
     if not path.exists():
         return None
-    require(not folder.is_symlink() and not path.is_symlink(), 'Unsafe record path')
-    problems = checker.problems(tag, platform, installer, records)
+    require(not records.is_symlink() and not folder.is_symlink() and not path.is_symlink(), 'Unsafe record path')
     try:
         data = json.loads(path.read_bytes())
     except ValueError:
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or str(data.get('installer_sha256', '')).lower() != file_digest(installer):
         return None
-    steps = data.get('steps')
-    entries = [data, *steps.values()] if isinstance(steps, dict) else [data]
-    if (any(isinstance(e, dict) and (e.get('result') == 'fail' or e.get('used_workarounds') is True) for e in entries)
-            and str(data.get('installer_sha256', '')).lower() == file_digest(installer)):
+    # A veto counts even when this platform needs no fresh proof or the record is incomplete.
+    if reports_failure(data):
         return False
-    if problems:
+    steps = data.get('steps')
+    if not isinstance(steps, dict):
         return None
-    shots = []
+    shots = {}
+    for name, step in steps.items():
+        if not isinstance(step, dict) or 'screenshot' not in step:
+            continue
+        require(isinstance(step['screenshot'], str), 'Invalid screenshot path')
+        shot = folder / step['screenshot']
+        require(not shot.is_symlink() and shot.resolve().is_relative_to(folder.resolve())
+                and shot.is_file() and step.get('screenshot_sha256') == file_digest(shot),
+                'Missing, unsafe or changed hands-on screenshot. Check screenshot_sha256.')
+        shots[name] = shot
+    if checker.problems(tag, platform, installer, records):
+        return None
     if seen is None:
         seen = set()
     for name in checker.STEPS:
-        shot = folder / data['steps'][name]['screenshot']
-        require(not shot.is_symlink() and shot.resolve().is_relative_to(folder.resolve()), 'Unsafe screenshot path')
+        shot = shots[name]
         try:
             with Image.open(shot, formats=('PNG', 'JPEG', 'WEBP')) as image:
                 image.verify()
@@ -122,8 +140,7 @@ def record(tag, platform, installer, records, seen=None):
         if pixels in seen:
             return None
         seen.add(pixels)
-        shots.append(file_digest(shot))
-    return digest([data, shots])
+    return digest(data)  # includes each verified screenshot hash
 
 
 def identify(draft, latest):
@@ -225,12 +242,19 @@ def private():
     output('gate', verify(json.loads(os.environ['SNAPSHOT'])))
 
 
+def tag_message(identity):
+    previous = identity['previous']
+    current = {k: identity[k] for k in ('id', 'tag', 'assets')}
+    return (f"Estimator {identity['source']}\nAuto Ship {os.environ['GITHUB_RUN_ID']}/{os.environ['GITHUB_RUN_ATTEMPT']} "
+            f"{current['id']} {digest(current)} {previous['id']} {digest(previous)}")
+
+
 def reverify():
     snap = json.loads(os.environ['SNAPSHOT'])
     gate = verify(snap)
-    decide(snap, gate)
+    records = decide(snap, gate)
     output('fresh', dict(at=int(time.time()), identity=digest(snap['identity']), attempt=snap['attempt'],
-                         required=gate['required']))
+                         records=records, receipt=digest(tag_message(snap['identity']))))
 
 
 def decide(snap, gate):
@@ -250,29 +274,57 @@ def decide(snap, gate):
             name = INSTALLERS[platform]
             body += f"- {platform} — {name} — SHA-256 `{s['assets'][name]['sha256']}`\n"
         notice(title, body)
+    return [p for p in INSTALLERS if snap['records'].get(p)]
 
 
-def verify_authors(tag, required):
-    # The caller pins this checkout to releases main. Only Tim is a documented account.
-    for platform in required:
+def verify_authors(tag, records):
+    # GitHub associates a commit on the default branch with its introducing PR.
+    checked = set()
+    for platform in records:
         path = f'e2e/{tag}/{platform}.json'
         rows = api(f"commits?sha={os.environ['GITHUB_SHA']}&path={path}&per_page=1")
-        require(len(rows) == 1 and SHA.fullmatch(rows[0].get('sha', ''))
-                and (rows[0].get('author') or {}).get('login') == 'Timothy-design77'
-                and rows[0].get('commit', {}).get('verification', {}).get('verified') is True,
+        require(len(rows) == 1 and SHA.fullmatch(rows[0].get('sha', '')), 'Missing record author')
+        commit = rows[0]
+        sha = commit['sha']
+        signature = (commit.get('commit') or {}).get('verification') or {}
+        require((commit.get('author') or {}).get('login') == TESTER
+                and (commit.get('committer') or {}).get('login') in (TESTER, 'web-flow')
+                and signature.get('verified') is True and signature.get('reason') == 'valid',
                 'Unverified hands-on record author')
+        if sha in checked:
+            continue
+        pulls = api(f'commits/{sha}/pulls')
+        require(len(pulls) == 1, 'Expected a single tester PR for the hands-on record')
+        pr = api(f"pulls/{pulls[0]['number']}")
+        require(pr.get('merged_at') and pr['base']['ref'] == 'main' and pr['base']['repo']['full_name'] == RELEASES
+                and (pr.get('user') or {}).get('login') == TESTER
+                and (pr.get('merged_by') or {}).get('login') == TESTER,
+                'Hands-on record must be opened and merged by the tester')
+        checked.add(sha)
+
+
+def installer_failed(job):
+    if not job['name'].startswith('check ('):
+        return False
+    # A failed setup, checkout or artifact upload is not an installer verdict.
+    if 'steps' not in job:
+        return job['conclusion'] == 'failure'
+    gates = ('Download the installer', 'Mac gate', 'Windows gate', 'Release gate', 'Fresh-install E2E record',
+             'The Linux .tar.gz', 'Install, open, save and reopen')
+    return any(s['conclusion'] == 'failure' and s['name'].startswith(gates) for s in job['steps'])
 
 
 def dispatched(anchor, key):
-    for marker in markers(anchor, key):
-        match = re.fullmatch(r'request (\d+)/(\d+) ship (\d+)', marker['description'])
-        if marker['context'] != key or not match or not authorized_commit(*match.groups()):
+    requests = [match for marker in markers(anchor, key) if marker['context'] == key
+                if (match := re.fullmatch(r'request (\d+)/(\d+) ship (\d+)', marker['description']))]
+    require(len(requests) <= 3, 'Automatic Ship retry limit reached (three retries). Inspect Ship before proceeding.')
+    for match in requests:
+        if not authorized_commit(*match.groups()):
             continue
-        # A veto during Ship needs another full dispatch once the private gate clears.
-        # Keep the hold on failed installer checks (reverify skipped).
-        checks = [step for job in jobs(match[3], 1) for step in [job, *job.get('steps', [])]
-                  if step['name'] in ('reverify', 'Verify final authorization')]
-        if not any(step['conclusion'] in ('failure', 'cancelled', 'timed_out') for step in checks):
+        ship = workflow_run('ship', match[3], 1)
+        if ship['status'] != 'completed' or ship['conclusion'] == 'success':
+            return True
+        if any(installer_failed(job) for job in jobs(match[3], 1)):
             return True
     return False
 
@@ -295,8 +347,8 @@ def dispatch():
     _, latest = recheck(snap)
     ready(latest)
     gate = json.loads(os.environ['GATE'])
-    decide(snap, gate)
-    verify_authors(snap['identity']['tag'], gate['required'])
+    records = decide(snap, gate)
+    verify_authors(snap['identity']['tag'], records)
     draft, _ = recheck(snap)
     check_ship(draft)
     tag = draft['tag_name']

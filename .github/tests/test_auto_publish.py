@@ -249,7 +249,11 @@ class DispatchTests(unittest.TestCase):
     def setUp(self):
         self.snap, self.draft, self.latest = snapshot(), release(), release(PREV, False, 1)
         self.receipts, self.calls, self.runs = [], [], []
-        self.writer = dict(sha=HEAD, author=dict(login='Timothy-design77'), commit=dict(verification=dict(verified=True)))
+        tim = dict(login='Timothy-design77')
+        self.writer = dict(sha=HEAD, author=tim, committer=tim, commit=dict(verification=dict(verified=True, reason='valid')))
+        self.pr = dict(user=tim, merged_by=tim, merged_at='now', merge_commit_sha=HEAD,
+                       base=dict(ref='main', repo=dict(full_name=common.RELEASES)))
+        self.pulls = [dict(number=7)]
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=TIP, GITHUB_RUN_ID='23',
                                     RUNNER_TEMP=str(self.tmp), GITHUB_REPOSITORY=common.RELEASES,
@@ -259,6 +263,10 @@ class DispatchTests(unittest.TestCase):
         def api(path, *args):
             if path.startswith('commits?'):
                 return [self.writer]
+            if path == f'commits/{HEAD}/pulls':
+                return self.pulls
+            if path == 'pulls/7':
+                return self.pr
             if path.endswith('/dispatches'):
                 self.calls.append(args)
                 return {'workflow_run_id': 33}
@@ -267,7 +275,8 @@ class DispatchTests(unittest.TestCase):
         mock('api', side_effect=api)
         mock('all_items', side_effect=lambda *_: [self.draft])
         mock('markers', return_value=self.receipts)
-        mock('jobs', return_value=[])
+        self.ship_jobs = mock('jobs', return_value=[])
+        self.ship_run = mock('workflow_run', create=True, return_value=dict(status='completed', conclusion='success'))
         mock('mark', side_effect=lambda _, key, desc: self.receipts.append(dict(context=key, description=desc)))
         mock('annotation', return_value=(BASE, 'Estimator ' + BASE))
         mock('evidence_tree', return_value=HEAD)
@@ -311,7 +320,10 @@ class DispatchTests(unittest.TestCase):
         folder.mkdir()
         installer = self.tmp / 'app'
         installer.write_bytes(b'linux')
-        for failure in [dict(result='fail'), dict(used_workarounds=True), dict(steps={'open': {'result': 'fail'}})]:
+        for failure in [dict(result='fail'), dict(used_workarounds=True), dict(steps={'open': {'result': 'fail'}}),
+                        dict(result='FAIL'), dict(result=' failed '), dict(result='fail '),
+                        dict(steps={'open': {'result': 'FaIlEd'}}), dict(steps={'extra': {'result': 'FAIL: crash'}}),
+                        dict(result='pass', notes='save failed on reopen')]:
             data = dict(failure, installer_sha256=common.file_digest(installer))
             (folder / 'linux.json').write_text(json.dumps(data))
             self.snap['records']['linux'] = auto.record(TAG, 'linux', installer, self.tmp)
@@ -335,6 +347,28 @@ class DispatchTests(unittest.TestCase):
             auto.api.assert_any_call(f'commits?sha={TIP}&path=e2e/{TAG}/{platform}.json&per_page=1')
         self.assertEqual(len(self.calls), 1)
 
+    def test_tester_commit_and_merged_pr_are_both_required(self):
+        for flow, job in [('auto-publish', 'dispatch'), ('ship', 'finish')]:
+            with self.subTest(flow=flow):
+                self.assertEqual(workflow(flow)['jobs'][job]['permissions'].get('pull-requests'), 'read')
+        outsider = dict(login='other')
+        for committer in ['Timothy-design77', 'web-flow']:
+            self.writer['committer'] = dict(login=committer)
+            good = self.pr
+            for change in [dict(user=outsider), dict(merged_by=outsider), dict(merged_at=None),
+                           dict(base=dict(ref='topic', repo=dict(full_name=common.RELEASES)))]:
+                self.pr = dict(good, **change)
+                with self.subTest(committer=committer, change=change), self.assertRaises(Blocked):
+                    auto.verify_authors(TAG, ['windows'])
+            self.pr = good
+            with patch.object(self, 'pulls', []), self.subTest(direct=committer), self.assertRaises(Blocked):
+                auto.verify_authors(TAG, ['windows'])
+            auto.verify_authors(TAG, ['windows'])
+        for committer in (outsider, None):
+            self.writer['committer'] = committer
+            with self.subTest(spoof=committer), self.assertRaises(Blocked):
+                self.poll(dict(green(self.snap), required=[]))  # optional passing evidence also needs provenance
+
     def test_cancelled_authorization_retries_identical_dispatch(self):
         self.poll()
         self.origin.return_value['conclusion'] = 'cancelled'
@@ -348,15 +382,63 @@ class DispatchTests(unittest.TestCase):
 
     def test_late_veto_allows_a_fresh_dispatch_after_new_passes(self):
         self.poll()
+        self.ship_run.return_value.update(conclusion='failure')
         for job in [dict(name='reverify', conclusion='failure'),
                     dict(name='publish', steps=[dict(name='Verify final authorization', conclusion='failure')])]:
             with patch.object(auto, 'jobs', return_value=[job]), patch.dict(os.environ, GITHUB_RUN_ID='24'):
                 self.poll()
         self.assertEqual(len(self.calls), 3)
         self.assertIn('inputs[approval]=24/1/' + common.digest([TIP, self.snap['identity']]), self.calls[-1])
-        with patch.object(auto, 'jobs', return_value=[dict(name='reverify', conclusion='skipped')]):
+        with patch.object(auto, 'jobs', return_value=[dict(name='check (win)', conclusion='failure'),
+                                                     dict(name='reverify', conclusion='skipped')]):
             self.poll()
         self.assertEqual(len(self.calls), 3)
+
+    def test_interrupted_authorized_ship_retries_unless_installer_failed(self):
+        check = 'check (ubuntu-latest, TakeoffPal-Linux-x86_64.AppImage)'
+        for status, jobs in [
+            ('cancelled', []), ('startup_failure', []),
+            ('cancelled', [dict(name=check, conclusion='cancelled')]),
+            ('timed_out', [dict(name=check, conclusion='timed_out')]),
+            ('failure', [dict(name=check, conclusion='failure',
+                              steps=[dict(name='Run actions/checkout@v4', conclusion='failure')])]),
+            ('cancelled', [dict(name='reverify', conclusion='skipped')]),
+            ('cancelled', [dict(name='reverify', conclusion='cancelled')]),
+            ('cancelled', [dict(name='publish', conclusion='cancelled',
+                                steps=[dict(name='Verify final authorization', conclusion='skipped')])]),
+            ('failure', [dict(name='publish', conclusion='failure',
+                              steps=[dict(name='Verify final authorization', conclusion='success')])]),
+        ]:
+            with self.subTest(status=status, jobs=jobs):
+                self.receipts.clear()
+                self.poll()
+                self.ship_run.return_value.update(conclusion=status)
+                self.ship_jobs.return_value = jobs
+                self.poll()
+                self.assertEqual(len(self.receipts), 2)
+        self.receipts.clear()
+        self.poll()
+        self.ship_run.return_value.update(conclusion='cancelled')
+        self.ship_jobs.return_value = [dict(name=check, conclusion='failure',
+                                            steps=[dict(name='Release gate', conclusion='failure')]),
+                                       dict(name='check (mac)', conclusion='cancelled')]
+        self.poll()
+        self.assertEqual(len(self.receipts), 1)
+
+    def test_retry_limit_blocks_without_more_dispatches_or_statuses(self):
+        self.ship_run.return_value.update(conclusion='failure')
+        self.ship_jobs.return_value = [dict(name='reverify', conclusion='failure')]
+        for _ in range(4):
+            self.poll()
+        for _ in range(2):
+            with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap), GATE=json.dumps(green(self.snap))), \
+                    patch.object(sys, 'argv', ['script', 'dispatch']):
+                self.assertEqual(common.main({'dispatch': auto.dispatch}), 1)
+        self.assertRegex((self.tmp / 'summary').read_text(), r'Blocked.*retry limit')
+        self.assertEqual((len(self.calls), len(self.receipts)), (4, 4))
+        self.snap['key'] += 'changed'
+        self.poll()
+        self.assertEqual(len(self.calls), 5)
 
     def test_held_polls_write_nothing_and_unrelated_manual_tags_do_not_hold(self):
         for asset in self.draft['assets']:
@@ -476,7 +558,7 @@ class EvidenceTests(unittest.TestCase):
             image = Image.new('RGB', (100, 100))
             image.putpixel((i, 0), (255, 255, 255))
             image.save(shot)
-            steps[name] = dict(result='pass', screenshot=shot.name)
+            steps[name] = dict(result='pass', screenshot=shot.name, screenshot_sha256=common.file_digest(shot))
         rec = dict(machine='fresh', tester='test', date='2026-12-18', result='pass', steps=steps,
                    fresh_install=True, used_workarounds=False, installer_sha256=common.file_digest(installer))
 
@@ -484,6 +566,15 @@ class EvidenceTests(unittest.TestCase):
             (folder / 'macos.json').write_text(json.dumps({**rec, **updates}))
             return auto.record(TAG, 'macos', installer, root)
 
+        self.assertTrue(record())
+        original = shot.read_bytes()
+        image.putpixel((10, 10), (255, 0, 0))
+        image.save(shot)
+        with self.subTest('later screenshot replacement'), self.assertRaisesRegex(Blocked, 'screenshot'):
+            record()
+        shot.write_bytes(original)
+        with self.subTest('unbound screenshot'), self.assertRaisesRegex(Blocked, 'screenshot'):
+            record(steps={**steps, 'extra': dict(result='pass', screenshot=shot.name)})
         self.assertTrue(record())
         seen = set()
         self.assertTrue(auto.record(TAG, 'macos', installer, root, seen))
@@ -497,14 +588,18 @@ class EvidenceTests(unittest.TestCase):
         self.assertIs(record(steps={**steps, 'open': dict(steps['open'], used_workarounds=True)}), False)
         for raw in (b'fake', shot.read_bytes()[:50], (folder / 'download.png').read_bytes()):
             shot.write_bytes(raw)
+            steps[name]['screenshot_sha256'] = common.file_digest(shot)
             self.assertIsNone(record())
         with Image.open(folder / 'download.png') as same:
             same.save(shot, compress_level=0)
+        steps[name]['screenshot_sha256'] = common.file_digest(shot)
         self.assertIsNone(record())
         Image.new('RGB', (100, 100)).save(shot)
+        steps[name]['screenshot_sha256'] = common.file_digest(shot)
         self.assertIsNone(record())
         shot.unlink()
-        self.assertIsNone(record())
+        with self.assertRaisesRegex(Blocked, 'screenshot'):
+            record()
 
 
 class ShipTests(unittest.TestCase):
@@ -520,6 +615,7 @@ class ShipTests(unittest.TestCase):
         identity = auto.identify(self.draft, self.latest)
         self.enterContext(patch.dict(os.environ, APPROVAL='23/1/' + common.digest([TIP, identity]),
                                     GITHUB_SHA=TIP, TAG=TAG, RUNNER_TEMP=str(self.root),
+                                    GITHUB_STEP_SUMMARY=str(self.root / 'summary'),
                                     GITHUB_RUN_ID='33', GITHUB_RUN_ATTEMPT='1', GITHUB_ACTOR=common.BOT))
         self.enterContext(patch.object(ship, 'all_items', return_value=[self.draft]))
         self.api = self.enterContext(patch.object(ship, 'api', return_value=self.latest))
@@ -530,7 +626,7 @@ class ShipTests(unittest.TestCase):
         self.enterContext(patch.object(common, 'api', side_effect=lambda path, *args: {
             'actions/runs/23/attempts/1': origin,
             'actions/runs/23/attempts/1/jobs?per_page=100': [dict(jobs=[self.job])]}[path]))
-        self.fresh = dict(at=int(time.time()), attempt='1', identity=common.digest(identity), required=[])
+        self.fresh = dict(at=int(time.time()), attempt='1', identity=common.digest(identity), records=[])
 
     def test_publish_requires_fresh_private_gate_and_unchanged_evidence(self):
         result = dict(self.draft, draft=False, published_at='now', immutable=True)
@@ -546,6 +642,58 @@ class ShipTests(unittest.TestCase):
                 with self.assertRaises(Blocked):
                     ship.publish()
                 self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
+
+    def test_failed_or_expired_publish_cleans_only_this_runs_unpublished_tag(self):
+        cleanup = workflow('ship')['jobs'].get('cleanup')
+        self.assertIsNotNone(cleanup, 'No cleanup after the protected push')
+        for guard in ('always()', "inputs.approval != ''", 'needs.finish.result'):
+            self.assertIn(guard, cleanup['if'])
+        self.assertIn('automatic_ship.py cleanup', cleanup['steps'][-1]['run'])
+        identity = auto.identify(self.draft, self.latest)
+        snap = dict(identity=identity, attempt='1', records={})
+        with patch.dict(os.environ, SNAPSHOT=json.dumps(snap)), patch.object(auto, 'output') as out, \
+                patch.object(auto, 'verify', return_value=dict(green(snap), required=[])):
+            auto.reverify()
+        os.environ['FRESH'] = json.dumps(out.call_args.args[1])
+        checked = [dict(state='active'), self.latest, dict(object=dict(sha=TIP))]
+        self.api.side_effect = checked
+        ship.prepare()
+        message = 'Estimator ' + (self.root / 'commit').read_text()
+        ref = f'refs/tags/{TAG}'
+        obj = dict(sha=HEAD, tag=TAG, object=dict(type='commit', sha=TIP), message=message)
+        responses = {f'git/matching-refs/tags/{TAG}': [dict(ref=ref, object=dict(type='tag', sha=HEAD))],
+                     f'git/tags/{HEAD}': obj, 'releases/3': self.draft}
+        with patch.object(ship, 'run') as git, patch.dict(os.environ, DEPLOY_KEY='fixture'):
+            for expired in [False, True]:
+                if expired:
+                    os.environ['FRESH'] = json.dumps(dict(json.loads(os.environ['FRESH']), at=1))
+                self.api.side_effect = [*checked, Blocked('PATCH failed')]
+                with self.assertRaisesRegex(Blocked, 'expired' if expired else 'PATCH failed'):
+                    ship.publish()
+                self.api.side_effect = lambda path: responses[path]
+                ship.cleanup()
+                git.assert_called_once()
+                self.assertIn(f'--force-with-lease={ref}:{HEAD}', git.call_args.args)
+                self.assertEqual(git.call_args.args[-1], ':' + ref)
+                git.reset_mock()
+            for row, field, value in [(obj, 'message', 'Estimator ' + MERGE),
+                                      (obj, 'message', message.replace('33/1', '32/1')),
+                                      (obj, 'message', message.replace('33/1 3', '33/1 7')),
+                                      (obj['object'], 'sha', BASE), (self.draft, 'draft', False),
+                                      (self.draft, 'tag_name', PREV), (os.environ, 'APPROVAL', ''),
+                                      (os.environ, 'GITHUB_ACTOR', 'human')]:
+                with self.subTest(field=field), patch.dict(row, {field: value}):
+                    with self.assertRaises(Blocked):
+                        ship.cleanup()
+                    git.assert_not_called()
+            git.side_effect = Blocked('lease rejected')
+            with self.assertRaisesRegex(Blocked, 'lease rejected'):
+                ship.cleanup()
+            git.assert_called_once()
+            git.reset_mock()
+            responses[f'git/matching-refs/tags/{TAG}'][0]['ref'] += '0'
+            ship.cleanup()
+            git.assert_not_called()
 
     def test_ship_rerun_cannot_reuse_original_dispatch(self):
         with patch.dict(os.environ, GITHUB_RUN_ATTEMPT='2'), self.assertRaises(Blocked):
