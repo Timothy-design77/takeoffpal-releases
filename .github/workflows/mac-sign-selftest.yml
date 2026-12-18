@@ -9,10 +9,9 @@ on:
     paths:
       - .github/sign-and-notarize-mac.sh
       - .github/check-mac-dmg.sh
-      - .github/mac-manifest.py
       - .github/macos-entitlements.plist
       - .github/signing-policy.json
-      - .github/check-e2e-record.py
+      - .github/*.py
       - .github/tests/**
       - .github/workflows/**
   workflow_dispatch:
@@ -39,13 +38,15 @@ jobs:
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_ship_mac_gate.py
       - name: Ship's E2E record step
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_e2e_record.py
+      - name: Auto publish
+        run: uv run -q --no-project --python 3.12 --with pyyaml==6.0.2 python -I .github/tests/test_auto_publish.py
       - name: Site health check
         run: uv run -q --no-project --with pyyaml==6.0.2 python -I .github/tests/test_site_health.py
       - name: Workflow lint
         if: runner.os == 'Linux'
         run: |
           bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
-          ./actionlint -color .github/workflows/{build,mac-dmg,mac-sign-selftest,ship}.yml  # the workflows this PR changes
+          ./actionlint -color .github/workflows/{build,mac-dmg,mac-sign-selftest,ship,auto-publish}.yml  # the workflows this PR changes
 
   real-unsigned:
     runs-on: macos-15

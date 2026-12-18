@@ -168,7 +168,7 @@ class E2ERecord(unittest.TestCase):
         self.assertNotIn('env', check['steps'][names.index(STEP_NAME)])  # no token once draft code may have run
         self.assertEqual(len(check['strategy']['matrix']['include']), 3)
         publish = SHIP['jobs']['publish']
-        self.assertEqual(publish['needs'], 'check')
+        self.assertEqual(publish['needs'], ['check', 'gate'])
         pnames = [s.get('name') for s in publish['steps']]
         self.assertLess(pnames.index(RECHECK_NAME), pnames.index('Push the release tag and publish the draft as Latest'))
 
