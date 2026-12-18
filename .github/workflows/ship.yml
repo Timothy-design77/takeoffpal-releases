@@ -16,6 +16,10 @@ on:
       tag:
         description: Draft release to check and publish, by its public tag (v5.x.y)
         required: true
+      approval:
+        description: Auto publish only. Leave blank for manual Ship.
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -206,6 +210,7 @@ jobs:
     environment: ship
     permissions:
       contents: write
+      actions: read  # check the originating Auto publish run
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -225,9 +230,15 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/again"
           cd "$RUNNER_TEMP/again"
           cat "$RUNNER_TEMP"/verified/verified-*/sha256 | sha256sum --strict -c || { echo "::error::The draft changed after the check job verified it"; exit 1; }
+      - name: Bind automatic Ship to the approved files and predecessor
+        if: inputs.approval != ''
+        env:
+          APPROVAL: ${{ inputs.approval }}
+        run: python3 -I .github/automatic_ship.py bind
       - name: Push the release tag and publish the draft as Latest
         env:
           DEPLOY_KEY: ${{ secrets.RELEASES_DEPLOY_KEY }}
+          APPROVAL: ${{ inputs.approval }}
         run: |
           assets="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets --jq 'select(.isDraft) | [.assets[].name] | sort | join(" ")')"
           installers="TakeoffPal-Linux-x86_64.AppImage TakeoffPal-Linux-x86_64.AppImage.sha256 TakeoffPal-Linux-x86_64.tar.gz TakeoffPal-Mac-arm64.dmg TakeoffPal-Mac-arm64.dmg.sha256 TakeoffPal-Setup.exe TakeoffPal-Setup.exe.sha256"
@@ -261,4 +272,8 @@ jobs:
           GIT_SSH_COMMAND="ssh -i '$RUNNER_TEMP/releases-key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
             git push -q "git@github.com:$GITHUB_REPOSITORY.git" "refs/tags/$TAG"
           rm "$RUNNER_TEMP/releases-key"
-          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          if [ -n "$APPROVAL" ]; then
+            python3 -I .github/automatic_ship.py publish
+          else
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          fi

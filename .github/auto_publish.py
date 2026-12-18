@@ -5,13 +5,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from estimator_gate import History
-from release_common import (FEED, HERE, INSTALLERS, RELEASES, SHA, TAG, all_items, annotation, api, assets,
-                            digest, file_digest, issue, main, mark, markers, output, production, published,
+from recovery import ready
+from release_common import (BOT, Blocked, FEED, HERE, INSTALLERS, RELEASES, SHA, TAG, all_items, annotation, api, assets,
+                            digest, file_digest, jobs, main, mark, markers, notice, output, production, published,
                             require, run, summary, version)
 
 checker = importlib.import_module('check-e2e-record')
@@ -22,11 +22,11 @@ def candidate(releases, latest):
     require(production(latest), 'No valid public Latest')
     floor = max(version(latest['tag_name']), version(FOLDED_VERSION))
     eligible = [r for r in releases if r['draft'] is True and r['prerelease'] is False
-                and TAG.fullmatch(r['tag_name']) and version(r['tag_name']) > floor]
+                and isinstance(r.get('tag_name'), str) and TAG.fullmatch(r['tag_name']) and version(r['tag_name']) > floor]
     if not eligible:
         return None
     selected = max(eligible, key=lambda r: version(r['tag_name']))
-    require(sum(r['tag_name'] == selected['tag_name'] for r in releases) == 1, 'Ambiguous release tag')
+    require(sum(r.get('tag_name') == selected['tag_name'] for r in releases) == 1, 'Ambiguous release tag')
     return selected
 
 
@@ -49,21 +49,21 @@ def download(release, name, root):
     return dest
 
 
-def check_files(draft, meta, root):
+def check_files(tag, meta, root):
     for name in INSTALLERS.values():
-        side = download(draft, name + '.sha256', root).read_bytes().split()
+        side = (root / (name + '.sha256')).read_bytes().split()
         require(side and side[0] == meta[name]['sha256'].encode(), 'Installer sidecar mismatch')
     if 'latest.json' not in meta:
         return
     require(FEED <= meta.keys(), 'Incomplete update pair')
-    note = json.loads(download(draft, 'latest.json', root).read_bytes())
+    note = json.loads((root / 'latest.json').read_bytes())
     entries = {'windows': INSTALLERS['windows']}
     if 'mac' in note:
         require(json.loads((HERE / 'signing-policy.json').read_text())['mac'] == 'required',
                 'Ship requires Mac signing for a Mac update note')
         entries['mac'] = INSTALLERS['macos']
     for key, name in entries.items():
-        url = f"https://github.com/{RELEASES}/releases/download/{draft['tag_name']}/{name}"
+        url = f'https://github.com/{RELEASES}/releases/download/{tag}/{name}'
         require(note[key]['url'].lower() == url.lower() and note[key]['sha256'].lower() == meta[name]['sha256'],
                 'Update note does not match the draft')
 
@@ -76,16 +76,10 @@ def manifest(setup):
     return sha
 
 
-def baseline(latest, message, root):
-    if message is not None:
-        return source(message)
-    # v5.2.0 predates annotated Ship tags. Its immutable installer supplies
-    # the PR range only. Ship still treats every front end as touched.
-    return manifest(download(latest, INSTALLERS['windows'], root))
-
-
-def record(tag, platform, installer, records):
+def record(tag, platform, installer, records, seen=None):
     """Use live Ship's checker and bind retries to the actual record and its screenshots."""
+    from PIL import Image
+
     folder = records / tag
     path = folder / f'{platform}.json'
     if not path.exists():
@@ -99,16 +93,35 @@ def record(tag, platform, installer, records):
     if problems:
         # A recorded customer failure on these bytes needs investigation.
         # Do not ask Tim to repeat the same failing test.
+        steps = data.get('steps') if isinstance(data, dict) else None
         if (isinstance(data, dict) and str(data.get('installer_sha256', '')).lower() == file_digest(installer)
                 and (data.get('result') == 'fail' or data.get('used_workarounds') is True or
                      any(isinstance(step, dict) and step.get('result') == 'fail'
-                         for step in (data.get('steps') or {}).values()))):
+                         for step in (steps.values() if isinstance(steps, dict) else [])))):
             return False
         return None
     shots = []
+    if seen is None:
+        seen = set()
     for name in checker.STEPS:
         shot = folder / data['steps'][name]['screenshot']
         require(not shot.is_symlink() and shot.resolve().is_relative_to(folder.resolve()), 'Unsafe screenshot path')
+        try:
+            with Image.open(shot, formats=('PNG', 'JPEG', 'WEBP')) as image:
+                image.verify()
+            with Image.open(shot, formats=('PNG', 'JPEG', 'WEBP')) as image:
+                if getattr(image, 'n_frames', 1) != 1:
+                    return None
+                image.load()
+                rgb = image.convert('RGB')
+                if all(lo == hi for lo, hi in rgb.getextrema()):
+                    return None
+                pixels = rgb.size, hashlib.sha256(rgb.tobytes()).digest()
+        except (OSError, SyntaxError, ValueError, EOFError, Image.DecompressionBombError):
+            return None
+        if pixels in seen:
+            return None
+        seen.add(pixels)
         shots.append(file_digest(shot))
     return digest([data, shots])
 
@@ -118,43 +131,35 @@ def identify(draft, latest):
                 assets=assets(draft), previous=published(latest))
 
 
-def manual_key(identity, commit):
-    # Unlike an automatic reservation, Ship has no extra inputs identifying
-    # which platforms mattered. Bind to the complete record folder at dispatch.
-    tree = run('git', 'ls-tree', '-r', '-z', commit, '--', 'e2e/' + identity['tag'])
-    return 'ship/manual/' + digest([identity['tag'], identity['assets'], hashlib.sha256(tree).hexdigest()])
+def evidence_tree(tag, commit):
+    return hashlib.sha256(run('git', 'ls-tree', '-r', '-z', commit, '--', 'e2e/' + tag)).hexdigest()
 
 
-def failed_manual():
-    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['workflow_run']
-    require(event['path'] == '.github/workflows/ship.yml' and event['head_branch'] == 'main'
-            and event['head_repository']['full_name'] == RELEASES and event['event'] == 'workflow_dispatch'
-            and SHA.fullmatch(event['head_sha']), 'Unexpected Ship event')
-    # Workflow-run metadata omits workflow_dispatch inputs. Read only the
-    # public check job's initial runner-generated TAG environment line. Never
-    # emit logs or take any positive authorization from them.
-    path = f"actions/runs/{event['id']}/attempts/{event['run_attempt']}/jobs"
-    rows = api(path)['jobs']
-    tag = None
-    for job in rows:
+def manual_tag(row):
+    # Dispatch inputs are absent from workflow_run. Only use logs for a negative hold.
+    for job in jobs(row['id'], row['run_attempt']):
         if not job['name'].startswith('check ('):
             continue
-        raw = run('gh', 'api', f"repos/{RELEASES}/actions/jobs/{job['id']}/logs")
+        try:
+            raw = run('gh', 'api', f"repos/{RELEASES}/actions/jobs/{job['id']}/logs")
+        except Blocked:
+            continue
         match = re.search(rb'(?m)^[0-9T:.-]+Z +TAG: (v[0-9]+\.[0-9]+\.[0-9]+)\s*$', raw[:32768])
         if match:
-            tag = match[1].decode()
-            break
-    require(tag, 'No public tag in the failed manual Ship check log')
-    latest = api('releases/latest')
-    releases = all_items('releases?per_page=100')
-    draft = candidate([r for r in releases if r['tag_name'] == tag], latest)
-    if not draft or any(a['updated_at'] > event['run_started_at'] for a in draft['assets']):
-        return
-    identity = identify(draft, latest)
-    key = manual_key(identity, event['head_sha'])
-    anchor, _ = annotation(latest['tag_name'])
-    if not markers(anchor, key):
-        mark(anchor, key, f'Observed failed manual Ship for {tag}')
+            return match[1].decode()
+    raise Blocked('Cannot identify failed manual Ship. Inspect its check logs.')
+
+
+def check_ship(draft):
+    # Check synchronously, including a failure while the private gate was running.
+    rows = api('actions/workflows/ship.yml/runs?branch=main&per_page=100')['workflow_runs']
+    tag = draft['tag_name']
+    for row in rows:
+        require(row['status'] == 'completed', 'A Ship run is active. Retry after it finishes.')
+        if (row['actor']['login'] != BOT and row['conclusion'] in ('failure', 'timed_out', 'startup_failure')
+                and all(a['updated_at'] <= row['run_started_at'] for a in draft['assets'])
+                and evidence_tree(tag, row['head_sha']) == evidence_tree(tag, os.environ['GITHUB_SHA'])):
+            require(manual_tag(row) != tag, 'Manual Ship failed on these files and records. Inspect Ship.')
 
 
 def inventory():
@@ -163,23 +168,37 @@ def inventory():
     if not draft:
         summary('No eligible production draft.')
         return
-    snap = identify(draft, latest)
-    tag = snap['tag']
+    identity = identify(draft, latest)
     anchor, message = annotation(latest['tag_name'])
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        check_files(draft, snap['assets'], root)
-        base = baseline(latest, message, root)
-        setup = download(draft, INSTALLERS['windows'], root)
-        require(manifest(setup) == snap['source'], 'Draft notes differ from Setup build manifest')
-        records = HERE.parent / 'e2e'
-        proof = {}
-        for platform, name in INSTALLERS.items():
-            if (records / tag / f'{platform}.json').exists():
-                installer = setup if platform == 'windows' else download(draft, name, root)
-                proof[platform] = record(tag, platform, installer, records)
-    output('snapshot', dict(identity=snap, base=base, unknown=message is None, records=proof, anchor=anchor,
-                            attempt=os.environ['GITHUB_RUN_ATTEMPT']))
+    tag = identity['tag']
+    key = 'ship/attempt/' + digest([tag, identity['source'], identity['assets'],
+                                    evidence_tree(tag, os.environ['GITHUB_SHA'])])
+    if dispatched(anchor, key):
+        summary(f'Already dispatched {tag} with these files and records. Check Ship.')
+        return
+    root = Path(os.environ['RUNNER_TEMP']) / 'draft'
+    root.mkdir()
+    for platform, name in INSTALLERS.items():
+        download(draft, name + '.sha256', root)
+        if platform == 'windows' or (HERE.parent / 'e2e' / tag / f'{platform}.json').exists():
+            download(draft, name, root)
+    if 'latest.json' in identity['assets']:
+        download(draft, 'latest.json', root)
+    output('draft', dict(identity=identity, base=source(message) if message else None, key=key,
+                         anchor=anchor, attempt=os.environ['GITHUB_RUN_ATTEMPT']))
+
+
+def inspect_files():
+    # No release token in the process parsing installers or decoding images.
+    snap = json.loads(os.environ['DRAFT'])
+    root = Path(os.environ['RUNNER_TEMP']) / 'draft'
+    identity = snap['identity']
+    check_files(identity['tag'], identity['assets'], root)
+    require(manifest(root / INSTALLERS['windows']) == identity['source'], 'Draft notes differ from Setup build manifest')
+    seen = set()
+    snap['records'] = {p: record(identity['tag'], p, root / name, HERE.parent / 'e2e', seen)
+                       for p, name in INSTALLERS.items()}
+    output('snapshot', snap)
 
 
 def required_platforms(changed, unknown):
@@ -192,7 +211,7 @@ def private():
     tip = history.pin()
     changed = history.verify(snap['base'], snap['identity']['source'], tip)
     require(history.current_tip() == tip, 'Estimator moved during checks')
-    output('gate', dict(passed=True, snapshot=digest(snap), required=required_platforms(changed, snap['unknown'])))
+    output('gate', dict(passed=True, snapshot=digest(snap), required=required_platforms(changed, changed is None)))
 
 
 def decide(snap, gate):
@@ -212,18 +231,12 @@ def decide(snap, gate):
         for platform in missing:
             name = INSTALLERS[platform]
             body += f"- {platform} — {name} — SHA-256 `{s['assets'][name]['sha256']}`\n"
-        issue(title, body)
-        summary(f'## {title}\n\n{body}')
-        return
-    issue(title, '')
-    # Reserve before starting Ship, even if the dispatch response is lost.
-    # Neither a new run ID, a main push nor an unrelated comment resets it.
-    key = 'ship/attempt/' + digest([tag, s['source'], s['assets'], evidence])
-    if markers(snap['anchor'], key) or markers(snap['anchor'], manual_key(s, os.environ['GITHUB_SHA'])):
-        summary(f'Already attempted {tag} with these files and records. Check the Ship run.')
-        return
-    mark(snap['anchor'], key, f'Reserved automatic Ship attempt for {tag}')
-    output('ready', True)
+        notice(title, body)
+
+
+def dispatched(anchor, key):
+    return any(m['context'] == key and m['description'].startswith('dispatched ')
+               for m in markers(anchor, key))
 
 
 def recheck(snap):
@@ -232,26 +245,38 @@ def recheck(snap):
     draft = candidate(all_items('releases?per_page=100'), latest)
     require(draft and identify(draft, latest) == snap['identity'], 'Draft or Latest changed during checks')
     require(api('git/ref/heads/main')['object']['sha'] == os.environ['GITHUB_SHA'], 'Release branch changed')
-
-
-def reserve():
-    snap = json.loads(os.environ['SNAPSHOT'])
-    runs = api('actions/workflows/ship.yml/runs?branch=main&per_page=100')['workflow_runs']
-    if any(row['status'] != 'completed' for row in runs):
-        summary('A Ship run is active. Check the draft again after it finishes.')
-        return
-    recheck(snap)
-    decide(snap, json.loads(os.environ['GATE']))
+    return draft, latest
 
 
 def dispatch():
     snap = json.loads(os.environ['SNAPSHOT'])
-    recheck(snap)
-    tag = snap['identity']['tag']
-    run('gh', 'workflow', 'run', 'ship.yml', '-R', RELEASES, '--ref', 'main', '-f', 'tag=' + tag)
+    anchor, key = snap['anchor'], snap['key']
+    if dispatched(anchor, key):
+        summary('Already dispatched with these files and records. Check Ship.')
+        return
+    draft, latest = recheck(snap)
+    ready(latest)
+    decide(snap, json.loads(os.environ['GATE']))
+    mark(anchor, key, 'reserved ' + os.environ['GITHUB_RUN_ID'])
+    try:
+        recheck(snap)
+        check_ship(draft)
+        tag = draft['tag_name']
+        fingerprint = digest([os.environ['GITHUB_SHA'], snap['identity']])
+        approval = f"{os.environ['GITHUB_RUN_ID']}/{snap['attempt']}/{fingerprint}"
+        result = api('actions/workflows/ship.yml/dispatches', '-H', 'X-GitHub-Api-Version: 2026-03-10',
+                     '-f', 'ref=main', '-f', 'inputs[tag]=' + tag, '-f', 'inputs[approval]=' + approval)
+        ship = result['workflow_run_id']
+        require(type(ship) is int and ship > 0, 'Ship dispatch did not return a run ID')
+    except Exception:
+        # Even a lost response cannot authorize a Ship: it must find its own
+        # run ID in the successful final job of this exact Auto publish attempt.
+        mark(anchor, key, 'failed ' + os.environ['GITHUB_RUN_ID'])
+        raise
+    mark(anchor, key, f'dispatched {ship}')
+    output('ship', ship)
     summary(f'Started Ship for {tag}. Ship must still pass all its checks.')
 
 
 if __name__ == '__main__':
-    sys.exit(main(dict(inventory=inventory, private=private, reserve=reserve, dispatch=dispatch,
-                       failed_manual=failed_manual)))
+    sys.exit(main(dict(inventory=inventory, inspect=inspect_files, private=private, dispatch=dispatch)))

@@ -1,4 +1,4 @@
-"""Observe unchanged Ship. Roll back only the verified previous Latest from that Ship run."""
+"""Recover only automatic Ship publications, using the predecessor sealed in the protected tag."""
 import json
 import os
 from pathlib import Path
@@ -7,84 +7,107 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_common import (FEED, INSTALLERS, RELEASES, SHA, annotation, api, digest, file_digest, issue, main,
-                            mark, markers, output, published, require, run, summary, version)
+from release_common import (BOT, FEED, INSTALLERS, RELEASES, annotation, api, digest, file_digest, jobs, latest_link, main,
+                            mark, markers, notice, output, published, require, run, summary, version, workflow_run)
 
-PRIOR = 'ship/previous/'
+INCONCLUSIVE = 'ship/inconclusive/'
 CHECKED = 'ship/probed/'
 RESTORED = 'ship/restored/'
 SIGNALS = {'Customer download missing', 'Customer digest mismatch', 'Customer installation failed',
-           'Customer startup failed', 'Customer saved job mismatch'}
+           'Customer project create failed', 'Customer project open failed', 'Customer startup failed',
+           'Customer saved job mismatch'}
 
 
-def capture():
-    """Called while Ship runs, outside its concurrency group. No draft or private access."""
-    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['workflow_run']
-    require(event['path'] == '.github/workflows/ship.yml' and event['event'] == 'workflow_dispatch'
-            and event['head_branch'] == 'main' and event['head_repository']['full_name'] == RELEASES
-            and SHA.fullmatch(event['head_sha']), 'Unexpected Ship event')
-    prior = published(api('releases/latest'))
-    context = PRIOR + f"{event['id']}/{event['run_attempt']}"
-    # Never overwrite an earlier observation on a rerun of this listener.
-    if not markers(event['head_sha'], context):
-        mark(event['head_sha'], context, f"{prior['id']} {prior['tag']} {digest(prior)}")
+def published_by(latest, commit, row):
+    return (row['event'] == 'workflow_dispatch' and row['head_sha'] == commit and
+            any(j['name'] == 'publish' and j['head_sha'] == commit and j['status'] == 'completed'
+                and j['started_at'] and j['completed_at'] and j['started_at'] <= latest['published_at'] <= j['completed_at']
+                for j in jobs(row['id'], row['run_attempt'])))
 
 
-def jobs(run_id, attempt):
-    pages = api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100', '--paginate', '--slurp')
-    return [job for page in pages for job in page['jobs']]
+def approved(latest):
+    """Manual Ship is its own approval. Auto Ship must also have passed public probes."""
+    target = published(latest)
+    commit, message = annotation(target['tag'])
+    if not message or re.fullmatch(r'Estimator [0-9a-f]{40}\s*', message):
+        path = f'actions/workflows/ship.yml/runs?branch=main&head_sha={commit}&status=success&per_page=100'
+        return any(row['actor']['login'] != BOT and row['conclusion'] == 'success'
+                   and published_by(latest, commit, row) for row in api(path)['workflow_runs'])
+    record = receipt(message)
+    if not record or record[2:4] != (str(target['id']), digest(target)):
+        return False
+    context = CHECKED + str(target['id'])
+    for status in markers(commit, context):
+        if status['context'] != context:
+            continue
+        match = re.fullmatch(r'([0-9]+)/([0-9]+)', status['description'])
+        if not match:
+            continue
+        row = workflow_run('recovery', *match.groups())
+        if row['conclusion'] == 'success' and any(
+                j['name'] == 'Verify ' + digest(target) and j['conclusion'] == 'success'
+                for j in jobs(*match.groups())):
+            return True
+    return False
 
 
-def previous(current, receipt):
-    match = re.fullmatch(PRIOR + r'([0-9]+)/([0-9]+)', receipt['context'])
-    require(match, 'Malformed Ship receipt')
-    target_id, tag, fingerprint = receipt['description'].split()
-    require(target_id.isdecimal() and version(tag) < version(current['tag']), 'Expected a strictly older Latest')
-    target = published(api(f'releases/{target_id}'))
-    require(target['id'] == int(target_id) and target['tag'] == tag and digest(target) == fingerprint,
-            'Previous Latest differs from the observed release')
-    return dict(current=current, previous=target, context=receipt['context'])
+def ready(latest):
+    require(os.environ.get('PROBE_CONFIGURED', '').lower() == 'true', 'Recovery probe credential is unavailable')
+    require(api('actions/workflows/recovery.yml')['state'] == 'active', 'Recovery workflow is not active')
+    require(approved(latest), 'Latest has no verified Ship approval. Wait for public verification or inspect recovery.')
+
+
+def receipt(message):
+    # Only automatic Ship adds this second line, before pushing its protected tag.
+    if not message or '\nAuto Ship ' not in message:
+        return None
+    match = re.fullmatch(r'Estimator [0-9a-f]{40}\nAuto Ship (\d+)/(\d+) (\d+) ([0-9a-f]{64}) (\d+) ([0-9a-f]{64})\s*',
+                         message)
+    require(match, 'Invalid automatic Ship tag')
+    return match.groups()
+
+
+def publication(latest, commit, record):
+    run_id, attempt, rid, expected, prior, fingerprint = record
+    current = published(latest)
+    row = workflow_run('ship', run_id, attempt)
+    require(str(current['id']) == rid and row['actor']['login'] == BOT and published_by(latest, commit, row),
+            'Latest does not match the automatic Ship publish job')
+    previous = api('releases/' + prior)
+    target = published(previous)
+    require(str(target['id']) == prior and digest(target) == fingerprint and version(target['tag']) < version(current['tag'])
+            and approved(previous), 'Cannot prove the approved predecessor. Inspect Latest immediately.')
+    return dict(commit=commit, current=current, previous=target, expected=expected, matched=digest(current) == expected)
 
 
 def discover():
-    # Check actual publication even when Ship reported failure or lost its response.
-    latest = api('releases/latest')
-    current = published(latest)
-    commit, message = annotation(current['tag'])
-    expected = None
+    event = None
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_run':
         event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())['workflow_run']
-        if event['conclusion'] == 'success':
-            expected = PRIOR + f"{event['id']}/{event['run_attempt']}"
-            require(message and commit == event['head_sha'] and latest['published_at'] >= event['run_started_at'],
-                    'Ship reported success but Latest does not show this publication. Inspect the release.')
-    if message is None:  # No new Ship, e.g. the old lightweight v5.2.0.
-        return
-    statuses = markers(commit, 'ship/')
-    rid = str(current['id'])
-    if any(s['context'] in (CHECKED + rid, RESTORED + rid) for s in statuses):
-        return
-    # The protected tag points at this Ship's main commit. Tie the snapshot to
-    # the actual publish job, including its run attempt, never to version order.
-    at = latest['published_at']
-    for receipt in sorted(statuses, key=lambda s: s['created_at'], reverse=True):
-        match = re.fullmatch(PRIOR + r'([0-9]+)/([0-9]+)', receipt['context'])
-        if not match or receipt['created_at'] >= at or (expected and receipt['context'] != expected):
-            continue
-        publish = [j for j in jobs(*match.groups()) if j['name'] == 'publish' and j['head_sha'] == commit]
-        if len(publish) != 1:
-            continue
-        job = publish[0]
-        if (job['status'] == 'completed' and job['started_at'] and job['completed_at']
-                and job['started_at'] <= at <= job['completed_at']):
-            pair = previous(current, receipt)
-            pair['commit'] = commit
-            output('pair', pair)
-            output('platforms', list(INSTALLERS) + [INSTALLERS['linux']] + sorted(FEED & current['assets'].keys()))
-            summary(f"Observed Latest {current['tag']} after {pair['previous']['tag']}.")
+        if event['actor']['login'] != BOT:
             return
-    require(not expected, 'No matching Ship observation. Check publication and the previous Latest immediately.')
-    summary('No matching pre-publication Ship observation. Automatic rollback is disabled for this release.')
+    latest = api('releases/latest')
+    commit, message = annotation(latest['tag_name'])
+    record = receipt(message)
+    if event and (not record or record[:2] != (str(event['id']), str(event['run_attempt']))):
+        require(event['conclusion'] != 'success', 'Ship succeeded but Latest does not match. Inspect the publication.')
+        return
+    if not record:
+        return  # manual, including scheduled discovery
+    rid = str(latest['id'])
+    statuses = markers(commit, 'ship/')
+    contexts = {s['context'] for s in statuses}
+    if RESTORED + rid in contexts or (CHECKED + rid in contexts and approved(latest)):
+        return
+    failures = {s['target_url'] for s in statuses if s['context'] == INCONCLUSIVE + rid}
+    if len(failures) >= 2 and os.environ.get('GITHUB_EVENT_NAME') == 'schedule':
+        summary('Automatic verification paused after two inconclusive runs. Inspect and re-run recovery manually.')
+        return
+    pair = publication(latest, commit, record)
+    current = pair['current']
+    output('pair', pair)
+    output('platforms', list(INSTALLERS) + [INSTALLERS['linux']] + sorted(FEED & current['assets'].keys()))
+    summary(f"Checking {current['tag']} against approved predecessor {pair['previous']['tag']}.")
 
 
 def reproduced(rows):
@@ -106,11 +129,18 @@ def reproduced(rows):
 
 def classify():
     pair = json.loads(os.environ['PAIR'])
-    if os.environ['RESULT'] == 'success':
-        mark(pair['commit'], CHECKED + str(pair['current']['id']), 'Both public checks passed')
+    rid = str(pair['current']['id'])
+    if digest(pair['current']) != pair['expected']:
+        reason = 'Published files differ from the automatic Ship approval'
+    elif os.environ['RESULT'] == 'success':
+        mark(pair['commit'], CHECKED + rid, f"{os.environ['GITHUB_RUN_ID']}/{os.environ['GITHUB_RUN_ATTEMPT']}")
         return
-    reason = reproduced(jobs(os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']))
-    require(reason, 'No matching completed customer failure on two fresh runners. Latest unchanged.')
+    else:
+        reason = reproduced(jobs(os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']))
+        if not reason:
+            mark(pair['commit'], INCONCLUSIVE + rid, 'Inconclusive public probes')
+            notice('Recovery inconclusive for ' + pair['current']['tag'],
+                   'Latest unchanged. Inspect the failed checks. Scheduled retries stop after two inconclusive runs.')
     output('confirmed', True)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
         print('reason=' + reason, file=out)
@@ -121,11 +151,7 @@ def verify_downloads(target, restored=False):
     with tempfile.TemporaryDirectory() as temp:
         for name, info in target['assets'].items():
             direct = f"https://github.com/{RELEASES}/releases/download/{target['tag']}/{name}"
-            url = direct
-            if restored:
-                url = f'https://github.com/{RELEASES}/releases/latest/download/{name}'
-                location = run('curl', '-fsSI', '-o', os.devnull, '-w', '%{redirect_url}', url)
-                require(location.decode() == direct, 'Latest link points at another release')
+            url = latest_link(target['tag'], name, attempts=7) if restored else direct
             dest = Path(temp) / name
             code = run('curl', '-fsSL', '--retry', '2', '--max-time', '240', '-o', str(dest), '-w', '%{http_code}', url)
             require(code == b'200' and file_digest(dest) == info['sha256'] and dest.stat().st_size == info['bytes'],
@@ -140,8 +166,10 @@ def restore():
     commit = pair['commit']
     old, target = pair['current'], pair['previous']
     require(os.environ['REASON'].strip(), 'Missing confirmation')
-    receipt, = [s for s in markers(commit, PRIOR) if s['context'] == pair['context']]
-    require(dict(previous(old, receipt), commit=commit) == pair, 'Changed rollback target')
+    latest = api('releases/latest')
+    head, message = annotation(latest['tag_name'])
+    record = receipt(message)
+    require(record and publication(latest, head, record) == pair, 'Changed rollback target or Latest')
     context = RESTORED + str(old['id'])
     require(not markers(commit, context), 'Already rolled back this release')
     verify_downloads(target)
@@ -159,11 +187,8 @@ def report():
     failed, target = pair['current']['tag'], pair['previous']['tag']
     result = (f'Restored {target} as Latest after {failed} failed.' if os.environ['SWITCH'] == 'success' else
               f'Could not verify automatic rollback from {failed} to {target}. Check Latest immediately.')
-    link = f"https://github.com/{RELEASES}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    detail = 'Reproduced on two runners — ' + os.environ['REASON']
-    issue('Takeoff Pal rollback — ' + failed, f'{result}\n\n{detail}\n\n[Recovery run]({link})')
-    summary(result)
+    notice('Takeoff Pal rollback — ' + failed, result + '\n\n' + os.environ['REASON'])
 
 
 if __name__ == '__main__':
-    sys.exit(main(dict(capture=capture, discover=discover, classify=classify, restore=restore, report=report)))
+    sys.exit(main(dict(discover=discover, classify=classify, restore=restore, report=report)))

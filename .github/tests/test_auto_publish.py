@@ -1,9 +1,9 @@
 """Local-only release fixtures. Neither gh nor real releases are used."""
 import copy
 import hashlib
-import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import auto_publish as auto
+import automatic_ship as ship
+import recovery
 import estimator_gate as gate
 import release_common as common
 from release_common import Blocked
@@ -38,7 +40,7 @@ def release(tag=TAG, draft=True, rid=3, feed=False):
 
 
 def snapshot():
-    return dict(identity=auto.identify(release(), release(PREV, False, 1)), anchor=BASE, base=BASE, unknown=False,
+    return dict(identity=auto.identify(release(), release(PREV, False, 1)), anchor=BASE, base=BASE, key="ship/attempt/test",
                 records=dict.fromkeys(auto.INSTALLERS, DIGEST), attempt='1')
 
 
@@ -61,20 +63,6 @@ def passes():
             verdict('Gemini 4 Neon', 3)]
 
 
-def record():
-    def step(name):
-        return {'result': 'pass', 'screenshot': name + '.png'}
-
-    platforms = {p: dict(clean_machine=True, machine='fresh VM', installer_sha256=DIGEST,
-                         steps={s: step(p + s) for s in ('installer_download', 'fresh_install', 'open')})
-                 for p in auto.INSTALLERS}
-    steps = {s: step(s) for s in gate.FULL_STEPS}
-    steps['bid_export_locked_totals']['locked_totals_match'] = True
-    steps['update_from_current_release_data_preserved'].update(from_release=PREV, data_preserved=True)
-    return dict(head_sha=HEAD, result='pass', public_data_only=True, plan_set='public',
-                build=dict(**step('build'), installer_sha256=dict.fromkeys(platforms, DIGEST)), platforms=platforms, steps=steps)
-
-
 def workflow(name):
     return yaml.safe_load((ROOT / f'workflows/{name}.yml').read_text())
 
@@ -82,6 +70,8 @@ def workflow(name):
 class DraftTests(unittest.TestCase):
     def test_exact_newer_and_folded_floor(self):
         old = release(PREV, False)
+        self.assertEqual(auto.candidate([release(None), release()], old)['tag_name'], TAG)
+        self.assertFalse(common.production(release(None, False)))
         for tag in ['v5.2.1', PREV, 'v5.1.8', RC, 'v5.2.2-beta', 'build-12345678', 'v05.2.2',
                     'v5.2.2\n', 'v5.2', 'v5.2.2+1', 'v5.2.2.0']:
             self.assertIsNone(auto.candidate([release(tag)], old), tag)
@@ -97,7 +87,7 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(auto.source(release()['body']), MERGE)
         for notes in ['', 'Estimator abcdef00', f'Estimator {MERGE} (main)',
                       f'Estimator {HEAD}\nEstimator {MERGE}']:
-            with self.assertRaises(gate.Blocked):
+            with self.assertRaises(Blocked):
                 auto.source(notes)
 
     def test_exact_files_optional_feed_and_valid_digests(self):
@@ -112,53 +102,62 @@ class DraftTests(unittest.TestCase):
         for key, value in [('state', 'new'), ('size', 0), ('digest', ''), ('name', 'extra')]:
             draft = release()
             draft['assets'][0][key] = value
-            with self.assertRaises(gate.Blocked):
+            with self.assertRaises(Blocked):
                 auto.assets(draft)
-
-    def test_lightweight_uses_immutable_setup_for_range_and_all_platforms_for_ship(self):
-        with patch.object(auto, 'download') as download, patch.object(auto, 'manifest', return_value=BASE):
-            self.assertEqual(auto.baseline(release(PREV, False), None, ROOT), BASE)
-            download.assert_called_once()
-            self.assertEqual(auto.required_platforms(['docs/test'], True), list(auto.INSTALLERS))
-            self.assertEqual(auto.baseline({}, 'Estimator ' + HEAD, ROOT), HEAD)
-            download.assert_called_once()
 
     def test_sidecar_and_optional_feed_match_ship(self):
         draft = release(feed=True)
         meta = common.assets(draft)
         note = dict(windows=dict(url=f'https://github.com/{common.RELEASES}/releases/download/{TAG}/TakeoffPal-Setup.exe',
                                  sha256=DIGEST))
-        with patch.object(auto, 'download') as download:
-            download.return_value.read_bytes.return_value = b'wrong'
-            with self.assertRaisesRegex(Blocked, 'sidecar'):
-                auto.check_files(draft, meta, ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in auto.INSTALLERS.values():
+                (root / (name + '.sha256')).write_text(DIGEST)
             for change in ({}, {'sha256': '1' * 64}, {'url': 'wrong'}):
-                feed = dict(windows={**note['windows'], **change})
-                download.return_value.read_bytes.side_effect = [DIGEST.encode()] * 3 + [json.dumps(feed).encode()]
+                (root / 'latest.json').write_text(json.dumps(dict(windows={**note['windows'], **change})))
                 if change:
                     with self.assertRaises(Blocked):
-                        auto.check_files(draft, meta, ROOT)
+                        auto.check_files(TAG, meta, root)
                 else:
-                    auto.check_files(draft, meta, ROOT)
-            download.return_value.read_bytes.side_effect = [DIGEST.encode()] * 3 + [json.dumps(dict(note, mac={})).encode()]
+                    auto.check_files(TAG, meta, root)
+            (root / 'latest.json').write_text(json.dumps(dict(note, mac={})))
             with self.assertRaisesRegex(Blocked, 'Mac signing'):
-                auto.check_files(draft, meta, ROOT)
+                auto.check_files(TAG, meta, root)
+            (root / (name + '.sha256')).write_text('wrong')
+            with self.assertRaisesRegex(Blocked, 'sidecar'):
+                auto.check_files(TAG, meta, root)
 
 
 class PrivateTests(unittest.TestCase):
-    def test_range_must_be_forward_on_first_parent(self):
+    def test_only_release_pr_even_with_historical_direct_commits(self):
         history = gate.History('.')
-        history.git = Mock(return_value='\n'.join([TIP, MERGE, BASE]).encode())
-        self.assertEqual(history.release_range(BASE, MERGE, TIP), [MERGE])
-        self.assertEqual(history.release_range(MERGE, TIP, TIP), [TIP])
-        for start, end in [(BASE, HEAD), (HEAD, MERGE), (TIP, MERGE), (BASE, BASE)]:
-            with self.assertRaises(Blocked):
-                history.release_range(start, end, TIP)
+        history.git = Mock(side_effect=lambda *args: {
+            'rev-list': f'{TIP}\n{MERGE}\n{HEAD}\n{BASE}', 'show': f'{TIP} {HEAD}',
+            'rev-parse': f'{TIP}\n{TIP}', 'diff': 'frontend/view\0'}[args[0]].encode())
+        def items(path):
+            return {f'commits/{MERGE}/pulls': [pr()], 'issues/1/comments': passes(), 'pulls/1/reviews': []}[path]
+        with patch.object(gate, 'items', side_effect=items), patch.object(gate, 'ci_problems', return_value=[]):
+            self.assertEqual(history.verify(BASE, MERGE, TIP), ['frontend/view'])
+            self.assertIsNone(history.verify(None, MERGE, TIP))
+            self.assertIsNone(history.verify('e' * 40, MERGE, TIP))
+            for start, end in [(BASE, 'e' * 40), (TIP, MERGE), (MERGE, MERGE)]:
+                with self.assertRaises(Blocked):
+                    history.verify(start, end, TIP)
+
+    def test_squash_fetches_exact_pr_head_and_checks_tree(self):
+        history = gate.History('.')
+        history.fetch = Mock(return_value=HEAD)
+        with patch.object(gate, 'items', return_value=[pr()]), patch.object(gate, 'checks', side_effect=[[], RUNS]):
+            history.git = Mock(side_effect=[MERGE.encode(), BASE.encode(), f'{BASE}\n{TIP}'.encode()])
+            with self.assertRaisesRegex(Blocked, 'tree'):
+                history.verify(None, MERGE, MERGE)
+            history.fetch.assert_called_once_with('refs/pull/1/head')
 
     def test_merged_pr_identity(self):
         self.assertEqual(gate.merged_pr(MERGE, [BASE, HEAD], [pr()]), (1, HEAD))
         for pulls in [[], [pr(head=BASE)], [pr(sha=HEAD)], [dict(pr(), merged_at=None)], [pr(), pr()]]:
-            with self.assertRaises(gate.Blocked):
+            with self.assertRaises(Blocked):
                 gate.merged_pr(MERGE, [BASE, HEAD], pulls)
 
     @patch.object(gate, 'items', return_value=[])
@@ -173,7 +172,12 @@ class PrivateTests(unittest.TestCase):
         self.assertFalse(problems(RUNS))
         self.assertFalse(problems([], RUNS))
         self.assertTrue(problems([], []))
-        self.assertTrue(problems([dict(RUNS[0], name='other')]))
+        vercel = dict(RUNS[0], name='Vercel Preview', app={'slug': 'vercel'})
+        self.assertFalse(problems([vercel], RUNS))
+        self.assertTrue(problems([vercel], RUNS[:-1]))
+        self.assertTrue(problems([vercel], [*RUNS[:-1], dict(RUNS[-1], conclusion='failure')]))
+        self.assertTrue(problems([dict(vercel, conclusion='failure')], RUNS))
+        self.assertTrue(problems([vercel, RUNS[0]]))
         for name in gate.REQUIRED:
             self.assertTrue(problems([r for r in RUNS if r['name'] != name]))
         for change in [dict(app={'slug': 'another-app'}), dict(conclusion='failure'), dict(status='queued'),
@@ -203,66 +207,27 @@ class PrivateTests(unittest.TestCase):
 
     def test_partial_response_is_not_absence(self):
         with patch.object(gate, 'pages', return_value=[dict(total_count=1, check_runs=[])]):
-            with self.assertRaises(gate.Blocked):
+            with self.assertRaises(Blocked):
                 gate.checks(MERGE)
 
     def test_trusted_latest_full_sha_and_neon_last(self):
-        def tier_reviews(events, head):
-            return gate.reviews(events, head, ['astra', 'security', 'neon'])
-
-        self.assertFalse(tier_reviews(list(reversed(passes())), HEAD))
-        for i in range(3):
-            events = passes()
-            events.pop(i)
-            self.assertTrue(tier_reviews(events, HEAD))
-        for change in [verdict('security-review', 4, 'FAIL'), verdict('astra', 4, 'NEEDS_FIXES'),
-                       verdict('neon', 4, 'CHANGES'), verdict('astra', 4), verdict('codex', 4)]:
-            self.assertTrue(tier_reviews(passes() + [change], HEAD))
+        self.assertFalse(gate.reviews(list(reversed(passes())), HEAD))
+        for who in ('security-review', 'Astra', 'Neon', 'Codex', 'Accessibility QA', 'Reviewer (independent)'):
+            for result in ('CHANGES', 'NEEDS_FIXES', 'FAIL'):
+                self.assertTrue(gate.reviews(passes() + [verdict(who, 4, result)], HEAD))
+        pair = [verdict('Codex', 1), verdict('Neon', 2)]
+        self.assertTrue(gate.reviews(pair + [verdict('Astra', 3, 'NEEDS_FIXES')], HEAD))
+        blocked = [verdict('Astra', 1), verdict('Security Review', 2, 'FAIL'), verdict('Neon', 3)]
+        self.assertTrue(gate.reviews(blocked, HEAD))
+        cleared = blocked + [verdict('Security Review', 4)]
+        self.assertTrue(gate.reviews(cleared, HEAD))
+        self.assertFalse(gate.reviews(cleared + [verdict('Neon', 5)], HEAD))
+        self.assertFalse(gate.reviews(pair + [verdict('Astra', 3, 'FAIL', author='outsider')], HEAD))
+        self.assertFalse(gate.reviews(pair + [verdict('Astra', 3, 'FAIL', head=TIP)], HEAD))
         for neon in [verdict('neon', 3, head=BASE), verdict('neon', 3, head=HEAD[:8]),
                      verdict('neon', 3, author='outsider'), dict(verdict('neon', 3), state='DISMISSED'),
                      verdict('neon', 2)]:
-            self.assertTrue(tier_reviews(passes()[:2] + [neon], HEAD))
-
-    def test_full_proof(self):
-        def screenshot(name, compression=0):
-            data = io.BytesIO()
-            pixels = hashlib.shake_256(name.encode()).digest(64 * 64)
-            Image.frombytes('L', (64, 64), pixels).save(data, 'PNG', compress_level=compression)
-            return data.getvalue()
-
-        def valid(rec, read=screenshot):
-            return gate.valid_proof(rec, HEAD, lambda tested: tested == BASE, read, 'full')
-
-        self.assertTrue(valid(record()))
-        self.assertTrue(valid(dict(record(), head_sha=BASE)))
-        for raw in [b'fake', b'\xff\xd8\xff' + bytes(1024), screenshot('build')[:-100]]:
-            self.assertFalse(valid(record(), lambda name: raw if name == 'build.png' else screenshot(name)))
-        for compression in (0, 6):
-            self.assertFalse(valid(record(), lambda name: screenshot('build.png', compression)
-                                   if name == 'save_reopen.png' else screenshot(name)))
-        rec = record()
-        rec['build']['installer_sha256']['linux'] = '1' * 64
-        self.assertFalse(valid(rec))
-        rec['platforms']['linux']['installer_sha256'] = '1' * 64
-        self.assertTrue(valid(rec))
-        for field in record():
-            rec = record()
-            del rec[field]
-            self.assertFalse(valid(rec), field)
-        for field, value in [('head_sha', TIP), ('result', 'fail'), ('public_data_only', False)]:
-            self.assertFalse(valid(dict(record(), **{field: value})))
-        for platform in auto.INSTALLERS:
-            for field in ('machine', 'clean_machine', 'steps', 'installer_sha256'):
-                rec = record()
-                del rec['platforms'][platform][field]
-                self.assertFalse(valid(rec))
-        for step in gate.FULL_STEPS:
-            rec = record()
-            rec['steps'][step]['screenshot'] = '../other.png'
-            self.assertFalse(valid(rec))
-        rec = record()
-        rec['steps']['bid_export_locked_totals']['locked_totals_match'] = False
-        self.assertFalse(valid(rec))
+            self.assertTrue(gate.reviews(passes()[:2] + [neon], HEAD))
 
     def test_current_reviews_trusted_and_exact(self):
         for first in ('astra', '@codex'):
@@ -272,287 +237,288 @@ class PrivateTests(unittest.TestCase):
                         [dict(pair[0], user={'login': 'guest'}), pair[1]], [pair[0], verdict('neon', 3, head=TIP)]):
                 self.assertTrue(gate.reviews(bad, HEAD))
 
-    def test_range_includes_earlier_pr_without_retroactive_tier_records(self):
-        history = gate.History('.')
-        history.policy = Mock(side_effect=lambda sha: {'version': 1} if sha == TIP else None)
-        history.git = Mock(return_value=f'{BASE} {HEAD}'.encode())
-        history.release_range = Mock(return_value=[MERGE, TIP])
-        history.changes = Mock(return_value=[])
-        history.proof = Mock()
-        second = passes()
-        def items(path):
-            return {f'commits/{MERGE}/pulls': [pr()], f'commits/{TIP}/pulls': [pr(TIP, HEAD, 2)],
-                    'issues/1/comments': passes(), 'issues/2/comments': second}.get(path, [])
-        with patch.object(gate, 'items', side_effect=items), patch.object(gate, 'checks', return_value=RUNS):
-            history.verify(BASE, MERGE, TIP)
-            second.pop()
-            with self.assertRaisesRegex(Blocked, 'PR 2'):
-                history.verify(BASE, MERGE, TIP)
-            history.proof.assert_not_called()
-
-    def test_own_tier_controls_pr_head_ci_reviews_and_record(self):
-        lighter = sorted(gate.REQUIRED - {'windows-installer-ci'})
-        policy = dict(paths=dict(green=['docs/**'], red=['ship/**']), added_only_green=[], default_tier='yellow',
-                      tim_yes=dict(paths=['ship/legal'], deleted_paths=[], bases=[]),
-                      gates=dict(green=dict(ci=lighter, reviews=['codex'], e2e='none'),
-                                 yellow=dict(ci=lighter, reviews=['astra', 'neon'], e2e='light'),
-                                 red=dict(ci=sorted(gate.REQUIRED), reviews=['astra', 'security', 'neon'], e2e='full')))
-        history = gate.History('.')
-        history.git = Mock(side_effect=lambda *args: BASE.encode() if args[0] == 'merge-base' else f'{BASE} {HEAD}'.encode())
-        history.policy = Mock(return_value=policy)
-        history.proof = Mock(return_value=True)
-        events = [verdict('Codex', 1)]
-        def items(path):
-            return {f'commits/{MERGE}/pulls': [pr()], 'issues/1/comments': events}.get(path, [])
-        with patch.object(gate, 'items', side_effect=items), patch.object(gate, 'checks', return_value=RUNS[:-1]) as ci:
-            history.changes = Mock(return_value=[('M', 'docs/guide.md')])
-            history.check_pr(MERGE, False, True)
-            history.proof.assert_not_called()
-            with self.assertRaisesRegex(Blocked, 'windows-installer'):
-                history.check_pr(MERGE, True, True)
-            history.changes.return_value = [('M', 'frontend/feature')]
-            with self.assertRaisesRegex(Blocked, 'astra'):
-                history.check_pr(MERGE, False, True)
-            events[:] = [verdict('Astra', 1), verdict('Neon', 2)]
-            history.check_pr(MERGE, False, True)
-            history.proof.assert_called_with(1, HEAD, 'light')
-            history.proof.return_value = False
-            with self.assertRaisesRegex(Blocked, 'yellow'):
-                history.check_pr(MERGE, False, True)
-            history.changes.return_value = [('M', 'ship/test')]
-            with self.assertRaisesRegex(Blocked, 'windows-installer'):
-                history.check_pr(MERGE, False, True)
-            ci.return_value = RUNS
-            with self.assertRaisesRegex(Blocked, 'security'):
-                history.check_pr(MERGE, False, True)
-            events[:] = passes()
-            with self.assertRaisesRegex(Blocked, 'red'):
-                history.check_pr(MERGE, False, True)
-            history.proof.return_value = True
-            history.check_pr(MERGE, True, True)
-            history.proof.assert_called_with(1, HEAD, 'full')
-            history.changes.return_value = [('M', 'ship/legal')]
-            with self.assertRaisesRegex(Blocked, 'approval'):
-                history.check_pr(MERGE, True, True)
-            events.append(dict(verdict('Tim', 4), body='Tim approved ' + HEAD))
-            history.check_pr(MERGE, True, True)
-
-    def test_unreadable_policy_is_not_absence(self):
-        history = gate.History('.')
-        history.git = Mock(side_effect=[b'', b'exists', b'{}'])
-        self.assertIsNone(history.policy(HEAD))
-        with self.assertRaises(Blocked):
-            history.policy(TIP)
-
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
-        self.snap = snapshot()
-        self.draft = release()
-        self.latest = release(PREV, False, 1)
-        self.receipts = {}
+        self.snap, self.draft, self.latest = snapshot(), release(), release(PREV, False, 1)
+        self.receipts, self.calls, self.runs = [], [], []
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=TIP, GITHUB_RUN_ID='23',
+                                    RUNNER_TEMP=str(self.tmp), GITHUB_REPOSITORY=common.RELEASES,
+                                    GITHUB_REF='refs/heads/main', GITHUB_STEP_SUMMARY=str(self.tmp / 'summary')))
         def mock(name, **kw):
-            obj = patch.object(auto, name, **kw)
-            self.addCleanup(obj.stop)
-            return obj.start()
-        self.manual = mock('manual_key', return_value='ship/manual/observed')
-        self.dispatch = mock('run')
-        self.issue = mock('issue')
-        self.summary = mock('summary')
-        self.runs = []
-        mock('api', side_effect=lambda path: {'releases/latest': self.latest,
-             'actions/workflows/ship.yml/runs?branch=main&per_page=100': {'workflow_runs': self.runs},
-             'git/ref/heads/main': {'object': {'sha': TIP}}}[path])
+            return self.enterContext(patch.object(auto, name, **kw))
+        def api(path, *args):
+            if path.endswith('/dispatches'):
+                self.calls.append(args)
+                return {'workflow_run_id': 33}
+            return {'releases/latest': self.latest, 'git/ref/heads/main': {'object': {'sha': TIP}},
+                    'actions/workflows/ship.yml/runs?branch=main&per_page=100': {'workflow_runs': self.runs}}[path]
+        mock('api', side_effect=api)
         mock('all_items', side_effect=lambda *_: [self.draft])
-        mock('markers', side_effect=lambda anchor, key: self.receipts.get((anchor, key)))
-        mock('mark', side_effect=lambda anchor, key, desc: self.receipts.update({(anchor, key): desc}))
+        mock('markers', return_value=self.receipts)
+        mock('mark', side_effect=lambda _, key, desc: self.receipts.append(dict(context=key, description=desc)))
+        mock('annotation', return_value=(BASE, 'Estimator ' + BASE))
+        mock('evidence_tree', return_value=HEAD)
+        self.ready = mock('ready')
         self.out = mock('output')
-        env = patch.dict(os.environ, GITHUB_RUN_ATTEMPT='1', GITHUB_SHA=TIP)
-        env.start()
-        self.addCleanup(env.stop)
 
     def poll(self, proof=None):
-        self.out.reset_mock()
         with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap),
                         GATE=json.dumps(green(self.snap) if proof is None else proof)):
-            auto.reserve()
-            if self.out.called:
-                self.out.assert_called_once_with('ready', True)
-                auto.dispatch()
+            auto.dispatch()
 
-    def test_inventory_through_dispatch_with_private_gate_and_no_frontend_change(self):
-        # Exercise the real handoff using a single merged PR with CI on its head.
-        with patch.object(auto, 'annotation', return_value=(BASE, 'Estimator ' + BASE)), \
-                patch.object(auto, 'check_files'), patch.object(auto, 'download'), \
+    def test_inventory_to_dispatch_and_early_duplicate_skip(self):
+        with patch.object(auto, 'download') as download, patch.object(auto, 'check_files'), \
                 patch.object(auto, 'manifest', side_effect=[HEAD, MERGE]):
-            with self.assertRaisesRegex(Blocked, 'manifest'):
-                auto.inventory()
-            self.out.assert_not_called()
             auto.inventory()
-        self.snap = self.out.call_args.args[1]
-        self.out.reset_mock()
-        history = gate.History('.')
-        history.pin = history.current_tip = Mock(return_value=TIP)
-        history.changes = Mock(return_value=[('M', 'docs/guide.md')])
-        history.git = Mock(side_effect=lambda *args: {'rev-list': f'{TIP}\n{MERGE}\n{BASE}',
-                           'ls-tree': '', 'show': f'{BASE} {HEAD}'}[args[0]].encode())
-        events = [verdict('Codex', 1), verdict('Neon', 2)]
-        def items(path):
-            return {f'commits/{MERGE}/pulls': [pr()], 'issues/1/comments': events}.get(path, [])
-        with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap), RUNNER_TEMP='/tmp'), \
-                patch.object(auto, 'History', return_value=history), patch.object(gate, 'items', side_effect=items), \
-                patch.object(gate, 'checks', side_effect=[[], [], [], RUNS, [], RUNS]):
-            with self.assertRaisesRegex(Blocked, 'CI missing'):
+            draft = self.out.call_args.args[1]
+            with patch.dict(os.environ, DRAFT=json.dumps(draft)):
+                with self.assertRaisesRegex(Blocked, 'manifest'):
+                    auto.inspect_files()
+                auto.inspect_files()
+            self.snap = self.out.call_args.args[1]
+            history = Mock()
+            history.pin.return_value = history.current_tip.return_value = TIP
+            history.verify.return_value = ['docs/test']
+            with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap)), patch.object(auto, 'History', return_value=history):
                 auto.private()
-            neon = events.pop()
-            with self.assertRaisesRegex(Blocked, 'neon'):
-                auto.private()
-            self.out.assert_not_called()
-            self.issue.assert_not_called()
-            self.dispatch.assert_not_called()
-            events.append(neon)
-            auto.private()
-        proof = self.out.call_args.args[1]
-        self.assertEqual(proof['required'], [])
-        self.poll(proof)
-        self.dispatch.assert_called_once()
+            history.verify.assert_called_once_with(BASE, MERGE, TIP)
+            proof = self.out.call_args.args[1]
+            self.assertEqual(proof['required'], [])
+            self.poll(proof)
+            self.assertEqual(len(self.calls), 1)
+            download.reset_mock()
+            auto.inventory()
+            download.assert_not_called()
 
-    def test_only_tag_sent_and_failed_attempt_not_repeated_on_schedule(self):
-        self.poll()
-        self.dispatch.assert_called_once_with('gh', 'workflow', 'run', 'ship.yml', '-R', common.RELEASES,
-                                               '--ref', 'main', '-f', 'tag=' + TAG)
+    def test_dispatch_is_bound_and_only_once_per_evidence_tree_and_draft(self):
         self.poll()
         self.poll()
-        self.assertEqual(self.dispatch.call_count, 1)
-        self.snap['records']['linux'] = 'f' * 64
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('inputs[tag]=' + TAG, self.calls[0])
+        self.assertIn('inputs[approval]=23/1/' + common.digest([TIP, self.snap['identity']]), self.calls[0])
+        self.out.assert_called_once_with('ship', 33)
+        self.assertEqual([r['description'] for r in self.receipts], ['reserved 23', 'dispatched 33'])
+        self.snap['key'] += 'changed'
         self.poll()
-        self.assertEqual(self.dispatch.call_count, 2)
-        self.draft['assets'][0]['digest'] = 'sha256:' + 'a' * 64
-        self.snap['identity'] = auto.identify(self.draft, self.latest)
-        self.poll()
-        self.assertEqual(self.dispatch.call_count, 3)
+        self.assertEqual(len(self.calls), 2)
 
-    def test_no_issue_or_dispatch_for_automated_failure_or_stale_snapshot(self):
-        self.snap['records'] = {}
-        good = green(self.snap)
-        for bad in (dict(good, passed=False), dict(good, snapshot='wrong'), dict(good, required=['unknown'])):
+    def test_failed_or_abandoned_reservation_retries(self):
+        self.receipts.append(dict(context=self.snap['key'], description='reserved 19'))
+        recheck = auto.recheck
+        def move_after_reservation(snap):
+            if self.receipts[-1]['description'] == 'reserved 23':
+                with patch.dict(os.environ, GITHUB_SHA=BASE):
+                    return recheck(snap)
+            return recheck(snap)
+        with patch.object(auto, 'recheck', side_effect=move_after_reservation), self.assertRaisesRegex(Blocked, 'branch changed'):
+            self.poll()
+        self.assertEqual(self.receipts[-1]['description'], 'failed 23')
+        self.ready.side_effect = Blocked('recovery unavailable')
+        with self.assertRaisesRegex(Blocked, 'recovery'):
+            self.poll()
+        self.ready.side_effect = None
+        self.poll()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_lost_response_does_not_authorize_a_run(self):
+        api = auto.api
+        def lost_response(path, *args):
+            if path.endswith('/dispatches'):
+                raise Blocked('lost response')
+            return api(path, *args)
+        with patch.object(auto, 'api', side_effect=lost_response), self.assertRaises(Blocked):
+            self.poll()
+        self.out.assert_not_called()
+        self.assertEqual(self.receipts[-1]['description'], 'failed 23')
+        self.poll()
+        self.out.assert_called_once_with('ship', 33)
+
+    def test_stale_snapshot_incomplete_gate_and_red_test_block(self):
+        for change in (dict(passed=False), dict(snapshot='wrong'), dict(required=['unknown'])):
             with self.assertRaises(Blocked):
-                self.poll(bad)
+                self.poll({**green(self.snap), **change})
         for key, value in [('tag_name', 'v5.2.1'), ('draft', False), ('body', ''), ('assets', []), ('id', 5)]:
             self.draft = dict(release(), **{key: value})
             with self.assertRaises(Blocked):
                 self.poll()
-        self.issue.assert_not_called()
-        self.dispatch.assert_not_called()
-
-    def test_active_ship_and_confirmed_test_failure_never_prompt_or_dispatch(self):
-        self.runs.append(dict(status='in_progress'))
-        self.poll()
-        self.runs.clear()
+        self.draft = release()
         self.snap['records']['linux'] = False
         with self.assertRaisesRegex(Blocked, 'fresh-install test failed'):
             self.poll()
-        self.issue.assert_not_called()
-        self.dispatch.assert_not_called()
+        self.assertFalse(self.calls)
 
-    def test_failed_manual_ship_blocks_the_next_automatic_attempt(self):
-        event = dict(path='.github/workflows/ship.yml', head_branch='main', head_sha=TIP,
-                     head_repository=dict(full_name=common.RELEASES), event='workflow_dispatch',
-                     id=8, run_attempt=2, run_started_at='2026-12-18T00:15:00Z')
-        for a in self.draft['assets']:
-            a['updated_at'] = '2026-12-18T00:00:00Z'
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'event.json'
-            path.write_text(json.dumps(dict(workflow_run=event)))
-            rows = dict(jobs=[dict(name='check (ubuntu-latest, app)', id=6)])
-            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(path)), patch.object(auto, 'annotation', return_value=(BASE, None)), \
-                    patch.object(auto, 'api', side_effect=[rows, self.latest]), \
-                    patch.object(auto, 'run', return_value=b'2026-12-18T00:15:04.123Z    TAG: v5.2.2\r\n'):
-                auto.failed_manual()
-        self.poll()
-        self.dispatch.assert_not_called()
-        self.manual.return_value = 'ship/manual/changed'
-        self.poll()
-        self.dispatch.assert_called_once()
-
-    def test_lost_response_and_partial_rerun_do_not_dispatch_again(self):
-        self.dispatch.side_effect = Blocked('Lost response')
-        with self.assertRaises(Blocked):
+    def test_active_ship_and_failed_manual_block_even_when_one_log_missing(self):
+        self.runs.append(dict(status='in_progress'))
+        with self.assertRaisesRegex(Blocked, 'active'):
             self.poll()
-        self.poll()
-        self.dispatch.assert_called_once()
-        with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap), GITHUB_RUN_ATTEMPT='2'):
-            with self.assertRaises(Blocked):
-                auto.dispatch()
+        for asset in self.draft['assets']:
+            asset['updated_at'] = '2026-12-01'
+        for result in ('failure', 'timed_out', 'startup_failure'):
+            self.runs[:] = [dict(status='completed', actor={'login': 'Timothy-design77'}, conclusion=result,
+                                 run_started_at='2026-12-10', head_sha=BASE, id=8, run_attempt=2)]
+            with patch.object(auto, 'jobs', return_value=[dict(name='check (app)', id=i) for i in (6, 7)]), \
+                    patch.object(auto, 'run', side_effect=[Blocked('missing'), b'2026-12-10T00:15:04Z    TAG: v5.2.2\r\n']), \
+                    self.assertRaisesRegex(Blocked, 'Manual Ship failed'):
+                self.poll()
+        self.assertFalse(self.calls)
 
-    def test_each_required_platform_missing_then_restored(self):
-        title = "Waiting on Tim's hands-on test: " + TAG
-        for p, name in auto.INSTALLERS.items():
-            self.snap = snapshot()
-            self.snap['records'].pop(p)
-            self.poll()
-            self.dispatch.assert_not_called()
-            self.assertEqual(self.issue.call_args.args[0], title)
-            for item in (name, p, DIGEST):
-                self.assertIn(item, self.issue.call_args.args[1])
-        self.snap = snapshot()
-        self.poll()
-        self.issue.assert_called_with(title, '')
-        self.dispatch.assert_called_once()
+    def test_missing_records_fail_run_with_exact_notice_and_hashes(self):
+        self.snap['records'] = {}
+        with patch.dict(os.environ, SNAPSHOT=json.dumps(self.snap), GATE=json.dumps(green(self.snap))), \
+                patch.object(sys, 'argv', ['script', 'dispatch']), patch('sys.stdout'):
+            self.assertEqual(common.main({'dispatch': auto.dispatch}), 1)
+        summary = (self.tmp / 'summary').read_text()
+        for item in ["Waiting on Tim's hands-on test: " + TAG, *auto.INSTALLERS, *auto.INSTALLERS.values(), DIGEST]:
+            self.assertIn(item, summary)
+        self.assertFalse(self.calls)
 
-    def test_live_checker_and_missing_or_stale_screenshot(self):
+
+class EvidenceTests(unittest.TestCase):
+    def test_live_checker_and_unknown_front_end(self):
         self.assertEqual(auto.required_platforms(['ship/windows/test'], False), ['windows'])
         self.assertEqual(auto.required_platforms(['ship/mac/test'], False), ['macos'])
         self.assertCountEqual(auto.required_platforms(['ship/unix/test'], False), ['linux', 'macos'])
         self.assertCountEqual(auto.required_platforms(['frontend/view'], False), auto.INSTALLERS)
+        self.assertCountEqual(auto.required_platforms([], True), auto.INSTALLERS)
         self.assertFalse(auto.required_platforms(['docs/test'], False))
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            folder = root / TAG
-            folder.mkdir()
-            installer = root / 'app'
-            installer.write_bytes(b'setup')
-            steps = {}
-            for name in auto.checker.STEPS:
-                shot = folder / (name + '.png')
-                Image.new('RGB', (10, 10)).save(shot)
-                steps[name] = dict(result='pass', screenshot=shot.name)
-            rec = dict(machine='fresh', tester='test', date='2026-12-18', result='pass', steps=steps,
-                       fresh_install=True, used_workarounds=False, installer_sha256=common.file_digest(installer))
-            (folder / 'macos.json').write_text(json.dumps(rec))
-            self.assertTrue(auto.record(TAG, 'macos', installer, root))
-            self.assertFalse(auto.record(TAG, 'linux', installer, root))
-            installer.write_bytes(b'changed')
-            self.assertFalse(auto.record(TAG, 'macos', installer, root))
-            installer.write_bytes(b'setup')
-            shot.unlink()
-            self.assertIsNone(auto.record(TAG, 'macos', installer, root))
-            (folder / 'macos.json').write_text(json.dumps(dict(rec, result='fail')))
-            self.assertIs(auto.record(TAG, 'macos', installer, root), False)
 
-    def test_upsert_one_bot_issue_and_close(self):
-        bot = dict(number=2, user=dict(login=common.BOT), title=TAG, state='open', body='old')
-        matches = [dict(bot, user=dict(login='guest')), dict(bot, pull_request={})]
-        with patch.object(common, 'all_items', return_value=matches), patch.object(common, 'api') as api:
-            common.issue(TAG, 'new')
-            api.assert_called_with('issues', '-f', 'title=' + TAG, '-f', 'body=new')
-            matches.append(bot)
-            common.issue(TAG, 'new')
-            api.assert_called_with('issues/2', '-X', 'PATCH', '-f', 'state=open', '-f', 'body=new')
-            common.issue(TAG, '')
-            api.assert_called_with('issues/2', '-X', 'PATCH', '-f', 'state=closed')
+    def test_decode_each_step_and_compare_pixels(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / TAG
+        folder.mkdir()
+        installer = root / 'app'
+        installer.write_bytes(b'setup')
+        steps = {}
+        for i, name in enumerate(auto.checker.STEPS):
+            shot = folder / (name + '.png')
+            image = Image.new('RGB', (100, 100))
+            image.putpixel((i, 0), (255, 255, 255))
+            image.save(shot)
+            steps[name] = dict(result='pass', screenshot=shot.name)
+        rec = dict(machine='fresh', tester='test', date='2026-12-18', result='pass', steps=steps,
+                   fresh_install=True, used_workarounds=False, installer_sha256=common.file_digest(installer))
 
-    def test_ship_bytes_match_live_main_and_no_new_publish_path(self):
-        ship = ROOT / 'workflows/ship.yml'
-        ref = subprocess.run(['git', 'show', 'main:.github/workflows/ship.yml'], cwd=ROOT, capture_output=True)
-        if ref.returncode == 0:
-            self.assertEqual(ship.read_bytes(), ref.stdout)
-        blob = b'blob %d\0' % ship.stat().st_size + ship.read_bytes()
-        self.assertEqual(hashlib.sha1(blob).hexdigest(), 'ab356b62a521fc28d475ca22b839b892363d9343')
+        def record(**updates):
+            (folder / 'macos.json').write_text(json.dumps({**rec, **updates}))
+            return auto.record(TAG, 'macos', installer, root)
+
+        self.assertTrue(record())
+        seen = set()
+        self.assertTrue(auto.record(TAG, 'macos', installer, root, seen))
+        (folder / 'linux.json').write_text(json.dumps(rec))
+        self.assertIsNone(auto.record(TAG, 'linux', installer, root, seen))
+        self.assertIsNone(record(steps=[]))
+        self.assertIsNone(record(installer_sha256=DIGEST))
+        self.assertIs(record(result='fail'), False)
+        self.assertIs(record(used_workarounds=True), False)
+        for raw in (b'fake', shot.read_bytes()[:50], (folder / 'download.png').read_bytes()):
+            shot.write_bytes(raw)
+            self.assertIsNone(record())
+        with Image.open(folder / 'download.png') as same:
+            same.save(shot, compress_level=0)
+        self.assertIsNone(record())
+        Image.new('RGB', (100, 100)).save(shot)
+        self.assertIsNone(record())
+        shot.unlink()
+        self.assertIsNone(record())
+
+
+class ShipTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.latest, self.draft = release(PREV, False, 1), release(feed=True)
+        (self.root / 'again').mkdir()
+        (self.root / 'commit').write_text(MERGE + '\n')
+        for asset in self.draft['assets']:
+            path = self.root / 'again' / asset['name']
+            path.write_text(asset['name'])
+            asset.update(size=path.stat().st_size, digest='sha256:' + common.file_digest(path))
+        identity = auto.identify(self.draft, self.latest)
+        self.enterContext(patch.dict(os.environ, APPROVAL='23/1/' + common.digest([TIP, identity]),
+                                    GITHUB_SHA=TIP, TAG=TAG, RUNNER_TEMP=str(self.root),
+                                    GITHUB_RUN_ID='33', GITHUB_RUN_ATTEMPT='1', GITHUB_ACTOR=common.BOT))
+        self.enterContext(patch.object(ship, 'all_items', return_value=[self.draft]))
+        self.api = self.enterContext(patch.object(ship, 'api', return_value=self.latest))
+        self.enterContext(patch.object(ship, 'workflow_run', return_value=dict(head_sha=TIP, conclusion='success')))
+        self.downloads = self.enterContext(patch.object(ship, 'verify_downloads'))
+        self.job = dict(name='Authorize Ship 33', conclusion='success')
+        self.enterContext(patch.object(ship, 'jobs', return_value=[self.job]))
+
+    def test_protected_receipt_and_publish_by_exact_id(self):
+        ship.bind()
+        self.downloads.assert_called_once_with(common.published(self.latest))
+        message = 'Estimator ' + (self.root / 'commit').read_text()
+        self.assertEqual(auto.source(message), MERGE)
+        result = dict(self.draft, draft=False, published_at='now', immutable=True)
+        self.assertEqual(recovery.receipt(message), ('33', '1', '3', common.digest(common.published(result)), '1',
+                                                      common.digest(common.published(self.latest))))
+        self.api.side_effect = [dict(state='active'), self.latest, result, result]
+        ship.publish()
+        self.api.assert_any_call('releases/3', '-X', 'PATCH', '-F', 'draft=false', '-F', 'prerelease=false',
+                                 '-f', 'make_latest=true')
+
+    def test_reject_change_before_or_after_checks_and_unconfirmed_dispatch(self):
+        for obj, key, value in [(self.draft, 'id', 7), (self.draft, 'body', 'Estimator ' + HEAD),
+                                (self.latest, 'id', 2), (self.job, 'name', 'Authorize Ship 34'),
+                                (self.job, 'conclusion', 'failure'), (os.environ, 'GITHUB_SHA', BASE),
+                                (os.environ, 'GITHUB_ACTOR', 'human')]:
+            old, obj[key] = obj[key], value
+            with self.assertRaises(Blocked, msg=key):
+                ship.bind()
+            obj[key] = old
+        for asset in self.draft['assets']:
+            path = self.root / 'again' / asset['name']
+            path.write_text('changed')
+            with self.assertRaisesRegex(Blocked, 'Downloaded'):
+                ship.bind()
+            path.write_text(asset['name'])
+        (self.root / 'commit').write_text(HEAD)
+        with self.assertRaisesRegex(Blocked, 'source'):
+            ship.bind()
+        self.draft['assets'][0]['digest'] = 'sha256:' + DIGEST
+        self.api.side_effect = [dict(state='active'), self.latest]
+        with self.assertRaisesRegex(Blocked, 'approval'):
+            ship.publish()
+        self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
+
+    def test_unavailable_predecessor_blocks_before_automatic_tag(self):
+        self.downloads.side_effect = Blocked('unavailable')
+        with self.assertRaisesRegex(Blocked, 'unavailable'):
+            ship.bind()
+        self.assertEqual((self.root / 'commit').read_text(), MERGE + '\n')
+
+    def test_manual_ship_executes_original_publish_and_preserves_live_gates(self):
+        contents = (ROOT / 'workflows/ship.yml').read_text()
+        inputs = workflow('ship')[True]['workflow_dispatch']['inputs']
+        self.assertEqual([name for name, data in inputs.items() if data['required']], ['tag'])
+        self.assertFalse(inputs['approval'].get('default'))
+        steps = workflow('ship')['jobs']['publish']['steps']
+        self.assertEqual(steps[-2]['if'], "inputs.approval != ''")
+        # Execute the final branch with a stub instead of gh.
+        branch = steps[-1]['run'].split('rm "$RUNNER_TEMP/releases-key"\n')[1]
+        result = subprocess.check_output(['bash', '-ec', 'gh() { echo "$@"; }\n' + branch],
+                                         env=dict(APPROVAL='', TAG=TAG, GITHUB_REPOSITORY=common.RELEASES))
+        self.assertEqual(result.decode().strip(), f'release edit {TAG} -R {common.RELEASES} --draft=false --prerelease=false --latest')
+        # Removing only the optional wiring must recover the live Ship blob, even on shallow CI checkouts.
+        contents = re.sub(r'      approval:\n(?:        .*\n){3}', '', contents)
+        contents = re.sub(r'      actions: read  # check the originating Auto publish run\n', '', contents)
+        contents = re.sub(r'      - name: Bind automatic Ship .*?\n      - name: Push', '      - name: Push', contents, flags=re.S)
+        contents = contents.replace('          APPROVAL: ${{ inputs.approval }}\n', '')
+        manual = contents[:contents.index('          if [ -n "$APPROVAL" ]')] + '          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest\n'
+        raw = manual.encode()
+        self.assertEqual(hashlib.sha1(b'blob %d\0' % len(raw) + raw).hexdigest(), 'ab356b62a521fc28d475ca22b839b892363d9343')
+
+    def test_private_read_only_and_no_issue_writers(self):
+        for name in ('auto-publish', 'recovery'):
+            for job in workflow(name)['jobs'].values():
+                self.assertNotIn('issues', job.get('permissions', {}))
         jobs = workflow('auto-publish')['jobs']
-        self.assertEqual(jobs['dispatch']['if'], "needs.reserve.outputs.ready == 'true'")
-        self.assertEqual(jobs['reserve']['needs'], ['inventory', 'verify'])
-        self.assertEqual(jobs['reserve']['permissions']['actions'], 'read')
-        self.assertNotIn('actions', jobs['inventory']['permissions'])
+        self.assertEqual(jobs['dispatch']['needs'], ['inventory', 'verify'])
         self.assertNotIn('permissions', jobs['verify'])
-        self.assertNotIn('make_latest', (ROOT / 'auto_publish.py').read_text())
+        action = next(s for s in jobs['verify']['steps'] if s.get('id') == 'estimator')
+        self.assertRegex(action['uses'], '@[a-f0-9]{40}$')
+        self.assertEqual(action['with']['repositories'], 'Estimator')
+        self.assertEqual({v for k, v in action['with'].items() if k.startswith('permission-')}, {'read'})
+        self.assertNotIn('GH_TOKEN', jobs['inventory']['steps'][-1]['env'])

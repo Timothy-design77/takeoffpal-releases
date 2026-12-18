@@ -1,5 +1,4 @@
 """Offline receipts, hosted job metadata, public downloads and release API fixtures."""
-import copy
 import hashlib
 import io
 import json
@@ -47,7 +46,7 @@ class ProbeTests(unittest.TestCase):
         self.assertIn('confirmed', jobs['restore']['if'])
         self.assertEqual(jobs['restore']['concurrency'], dict(group='ship', queue='max'))
         self.assertIn('always()', jobs['report']['if'])
-        self.assertEqual(jobs['report']['permissions'], {'contents': 'read', 'issues': 'write'})
+        self.assertEqual(jobs['report']['permissions'], {'contents': 'read'})
 
     def test_install_failures_and_timeouts_are_distinct(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
@@ -97,13 +96,57 @@ class ProbeTests(unittest.TestCase):
             with patch.object(probe, 'call', return_value=dict(processing_run_id=None, project_path=tmp, project_id='1')):
                 self.assertEqual(probe.completed_job({}, dict(project_id='1')), ('1', Path(tmp).resolve()))
 
-    def test_public_download_404_and_wrong_bytes_but_not_http_500(self):
+    @patch.object(probe, 'latest_link', return_value='direct')
+    def test_public_download_404_and_wrong_bytes_but_not_http_500(self, link):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'file').write_bytes(b'wrong')
             for status, error in [(b'404', probe.CustomerFailure), (b'200', probe.CustomerFailure), (b'500', common.Blocked)]:
                 with patch.object(subprocess, 'run', return_value=Mock(stdout=status)), self.assertRaises(error):
-                    probe.download('file', {'file': dict(sha256='0' * 64)}, root)
+                    probe.download(TAG, 'file', {'file': dict(sha256='0' * 64)}, root)
+
+
+    def test_stale_redirect_is_never_a_customer_failure_and_propagation_retries(self):
+        url = f'https://github.com/{common.RELEASES}/releases/download/{TAG}/file'
+        with patch.object(common, 'run', side_effect=[b'old', b'old', common.Blocked('timeout'), url.encode()]), \
+                patch.object(common.time, 'sleep') as sleep, patch.object(subprocess, 'run') as download:
+            with self.assertRaises(common.Blocked):
+                probe.download(TAG, 'file', {}, Path('.'))
+            download.assert_not_called()
+            self.assertEqual(common.latest_link(TAG, 'file', attempts=3), url)
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_headless_launch_uses_windows_build_directory(self):
+        command = ['/build/runtime/python.exe', '-B']
+        with patch.object(subprocess, 'Popen') as launch, patch.object(probe, 'startup', side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                probe.exercise(command, Path('.'), 'fixture')
+            args = launch.call_args
+            self.assertEqual(args.kwargs['cwd'], Path('/build'))
+            self.assertEqual(args.args[0][2:5], ['--no-browser', '--port', '0'])
+
+    def test_clean_early_exit_and_partial_session_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe.time, 'sleep'):
+            path = Path(tmp) / 'session'
+            path.write_text('{}')
+            app = Mock()
+            app.poll.return_value = 0
+            with self.assertRaises(common.Blocked):
+                probe.startup(app, path)
+            app.poll.return_value = None
+            with patch.object(Path, 'read_bytes', side_effect=[b'{', b'{}']), \
+                    patch.object(probe, 'call', return_value=dict(status='ready')):
+                self.assertEqual(probe.startup(app, path), {})
+
+    def test_project_server_error_only_on_specific_operation(self):
+        session = dict(origin='http://127.0.0.1:1', token='fixture')
+        error = probe.urllib.error.HTTPError('', 500, '', {}, None)
+        with patch.object(probe.urllib.request, 'urlopen', side_effect=error):
+            for route in ('project/open', 'project/create'):
+                with self.assertRaisesRegex(probe.CustomerFailure, route):
+                    probe.call(session, route)
+            with self.assertRaises(probe.urllib.error.HTTPError):
+                probe.call(session, 'license')
 
 
 class RecoveryTests(unittest.TestCase):
@@ -113,97 +156,155 @@ class RecoveryTests(unittest.TestCase):
         self.old['published_at'] = '2026-12-15T00:05:00Z'
         self.prior = common.published(self.target)
         self.current = common.published(self.old)
-        self.receipt = dict(context='ship/previous/33/1', description=f'1 {PREV} {common.digest(self.prior)}',
-                            created_at='2026-12-15T00:01:00Z')
-        self.pair = dict(previous=self.prior, current=self.current, context=self.receipt['context'], commit=BASE)
-        env = patch.dict(os.environ, PAIR=json.dumps(self.pair), REASON='Customer startup failed',
-                         GITHUB_RUN_ID='123', GITHUB_EVENT_NAME='schedule')
-        env.start()
-        self.addCleanup(env.stop)
+        expected = common.digest(self.current)
+        self.message = f'Estimator {BASE}\nAuto Ship 33/1 5 {expected} 1 {common.digest(self.prior)}'
+        self.pair = dict(previous=self.prior, current=self.current, expected=expected, matched=True, commit=BASE)
+        self.enterContext(patch('sys.stdout'))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, PAIR=json.dumps(self.pair), REASON='Customer startup failed',
+                                    PROBE_CONFIGURED='true', GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', GITHUB_EVENT_NAME='schedule',
+                                    GITHUB_STEP_SUMMARY=str(self.tmp / 'summary'), GITHUB_OUTPUT=str(self.tmp / 'out')))
+        self.row = dict(id=33, run_attempt=1, head_sha=BASE, actor=dict(login=common.BOT), event='workflow_dispatch',
+                        conclusion='success')
+        self.job = dict(name='publish', head_sha=BASE, status='completed', conclusion='success',
+                        started_at='2026-12-15T00:04:00Z', completed_at='2026-12-15T00:06:00Z')
+        def mock(name, **kw):
+            return self.enterContext(patch.object(recovery, name, **kw))
+        self.run = mock('workflow_run', return_value=self.row)
+        self.jobs = mock('jobs', return_value=[self.job])
+        self.api = mock('api', side_effect=lambda path: self.old if path == 'releases/latest' else self.target)
+        self.annotation = mock('annotation', return_value=(BASE, self.message))
+        self.markers = mock('markers', return_value=[])
+        self.mark = mock('mark')
+        self.out = mock('output')
 
-    def test_only_observed_older_immutable_release(self):
-        with patch.object(recovery, 'api', return_value=self.target) as api:
-            self.assertEqual(recovery.previous(self.current, self.receipt)['previous'], self.prior)
-            for change in [dict(draft=True), dict(prerelease=True), dict(immutable=False), dict(published_at=None),
-                           dict(tag_name='v5.1.9'), dict(id=4), dict(assets=[])]:
-                api.return_value = dict(self.target, **change)
+    def test_manual_success_requires_matching_publish_job_for_predecessor(self):
+        self.annotation.return_value = BASE, 'Estimator ' + BASE
+        self.row['actor']['login'] = 'Timothy-design77'
+        self.api.side_effect = None
+        self.api.return_value = dict(workflow_runs=[self.row])
+        self.assertTrue(recovery.approved(self.old))
+        self.row['conclusion'] = 'failure'
+        self.assertFalse(recovery.approved(self.old))
+        self.row['conclusion'] = 'success'
+        self.job['completed_at'] = '2026-12-15T00:04:59Z'
+        self.assertFalse(recovery.approved(self.old))
+        with patch.dict(os.environ, PROBE_CONFIGURED='false'), self.assertRaisesRegex(common.Blocked, 'credential'):
+            recovery.ready(self.old)
+        self.api.return_value = dict(state='disabled_manually')
+        with self.assertRaisesRegex(common.Blocked, 'not active'):
+            recovery.ready(self.old)
+
+    def test_unverified_intervening_release_and_spoofed_probes_never_approved(self):
+        self.api.side_effect = None
+        self.api.return_value = dict(state='active')
+        with self.assertRaisesRegex(common.Blocked, 'approval'):
+            recovery.ready(self.old)
+        marker = dict(context='ship/probed/5', description='77/1')
+        self.markers.return_value = [marker, marker]
+        self.assertFalse(recovery.approved(self.old))
+        self.jobs.return_value = [dict(name='Verify ' + self.pair['expected'], conclusion='success')]
+        recovery.ready(self.old)
+        self.run.assert_called_with('recovery', '77', '1')
+        self.row['conclusion'] = 'failure'
+        self.assertFalse(recovery.approved(self.old))
+
+    def test_workflow_identity_requires_main_and_expected_repository_and_path(self):
+        row = dict(path='.github/workflows/recovery.yml', head_repository=dict(full_name=common.RELEASES),
+                   head_branch='main', head_sha=BASE)
+        with patch.object(common, 'api', return_value=row) as api:
+            self.assertEqual(common.workflow_run('recovery', '77', '1'), row)
+            for change in [dict(head_branch='other'), dict(path='untrusted'), dict(head_repository=dict(full_name='fork'))]:
+                api.return_value = dict(row, **change)
                 with self.assertRaises(common.Blocked):
-                    recovery.previous(self.current, self.receipt)
-            api.return_value = self.target
-            for tag in (PREV, 'v5.1.9'):
-                with self.assertRaises(common.Blocked):
-                    recovery.previous(dict(self.current, tag=tag), self.receipt)
+                    common.workflow_run('recovery', '77', '1')
 
-    def test_receipt_must_predate_publication_and_match_exact_ship_job_even_on_failure(self):
-        job = dict(name='publish', head_sha=BASE, status='completed', conclusion='failure',
-                   started_at='2026-12-15T00:04:00Z', completed_at='2026-12-15T00:06:00Z')
-        with patch.object(recovery, 'api', side_effect=lambda p: self.old if p == 'releases/latest' else self.target), \
-                patch.object(recovery, 'annotation', return_value=(BASE, 'Estimator ' + BASE)), \
-                patch.object(recovery, 'markers', return_value=[self.receipt]), patch.object(recovery, 'summary'), \
-                patch.object(recovery, 'output') as out, patch.object(recovery, 'jobs', return_value=[job]) as jobs:
+    def test_never_probe_manual_ship_event_or_scheduled_manual_latest(self):
+        path = self.tmp / 'event'
+        path.write_text(json.dumps(dict(workflow_run=dict(actor=dict(login='Timothy-design77')))))
+        with patch.dict(os.environ, GITHUB_EVENT_NAME='workflow_run', GITHUB_EVENT_PATH=str(path)):
             recovery.discover()
-            jobs.assert_called_once_with('33', '1')
-            out.assert_any_call('pair', self.pair)
-            out.reset_mock()
-            job['completed_at'] = '2026-12-15T00:04:59Z'
+        self.api.assert_not_called()
+        for message in (None, 'Estimator ' + BASE):
+            self.annotation.return_value = BASE, message
             recovery.discover()
-            out.assert_not_called()
-            self.receipt['created_at'] = self.old['published_at']
-            recovery.discover()
-            out.assert_not_called()
+        self.out.assert_not_called()
 
-    def test_reported_ship_success_with_unchanged_latest_is_an_error(self):
-        event = dict(conclusion='success', id=33, run_attempt=1, run_started_at='2026-12-15T00:00:00Z', head_sha=BASE)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'event.json'
-            path.write_text(json.dumps(dict(workflow_run=event)))
-            with patch.dict(os.environ, GITHUB_EVENT_NAME='workflow_run', GITHUB_EVENT_PATH=str(path)), \
-                    patch.object(recovery, 'api', return_value=self.target), \
-                    patch.object(recovery, 'annotation', return_value=(BASE, None)), \
-                    self.assertRaisesRegex(common.Blocked, 'reported success'):
-                recovery.discover()
+    @patch.object(recovery, 'approved', return_value=True)
+    def test_real_publish_window_even_when_ship_reports_failure(self, approved):
+        self.row['conclusion'] = 'failure'
+        recovery.discover()
+        self.out.assert_any_call('pair', self.pair)
+        self.run.assert_called_with('ship', '33', '1')
+        self.row['actor']['login'] = 'human'
+        with self.assertRaisesRegex(common.Blocked, 'automatic Ship'):
+            recovery.discover()
+        self.row['actor']['login'] = common.BOT
+        self.job['completed_at'] = '2026-12-15T00:04:59Z'
+        with self.assertRaisesRegex(common.Blocked, 'publish job'):
+            recovery.discover()
 
-    def test_retry_after_failure_and_verify_patch_and_latest(self):
-        with patch.object(recovery, 'markers', side_effect=lambda _, prefix: [self.receipt] if prefix == recovery.PRIOR else []), \
-                patch.object(recovery, 'verify_downloads') as verify, patch.object(recovery, 'api') as api, \
-                patch.object(recovery, 'mark') as mark, patch.object(recovery, 'issue') as issue, patch.object(recovery, 'summary'):
-            for answers in ([self.target, self.target], [self.target, self.old, self.old],
-                            [self.target, self.old, self.target, self.old]):
-                api.side_effect = answers
+    def test_inconclusive_is_red_and_bounded_by_distinct_runs(self):
+        with patch.dict(os.environ, RESULT='failure'), self.assertRaisesRegex(common.Blocked, 'inconclusive'):
+            recovery.classify()
+        self.mark.assert_called_once()
+        self.assertIn('Latest unchanged', (self.tmp / 'summary').read_text())
+        self.markers.return_value = [dict(context='ship/inconclusive/5', target_url=str(i)) for i in (1, 2)]
+        recovery.discover()
+        self.out.assert_not_called()
+
+    def test_different_published_bytes_trigger_recovery_without_running_them(self):
+        self.assertIn('.matched', workflow('recovery')['jobs']['probe']['if'])
+        pair = dict(self.pair, matched=False, expected='1' * 64)
+        with patch.dict(os.environ, RESULT='skipped', PAIR=json.dumps(pair)):
+            recovery.classify()
+        self.out.assert_called_once_with('confirmed', True)
+        self.mark.assert_not_called()
+
+    @patch.object(recovery, 'approved', return_value=True)
+    def test_immutable_exact_older_predecessor_reverified_before_restore(self, approved):
+        for change in [dict(draft=True), dict(prerelease=True), dict(immutable=False), dict(published_at=None),
+                       dict(tag_name='v5.1.9'), dict(id=4), dict(assets=[])]:
+            self.api.side_effect = [self.old, dict(self.target, **change)]
+            with self.assertRaises(common.Blocked):
+                recovery.restore()
+        self.api.side_effect = [self.old, self.target]
+        approved.return_value = False
+        with self.assertRaisesRegex(common.Blocked, 'predecessor'):
+            recovery.restore()
+        self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))
+
+    @patch.object(recovery, 'approved', return_value=True)
+    def test_rollback_checks_latest_patch_result_and_handles_duplicate_observations(self, approved):
+        with patch.object(recovery, 'verify_downloads') as verify:
+            for answers in ([self.target], [self.old, self.old], [self.old, self.target, self.old]):
+                self.api.side_effect = [self.old, self.target, *answers]
                 with self.assertRaises(common.Blocked):
                     recovery.restore()
-                mark.assert_not_called()
-            with patch.dict(os.environ, SWITCH='failure'):
-                recovery.report()
-                self.assertIn('could not verify', issue.call_args.args[1].lower())
-            api.reset_mock()
-            api.side_effect = [self.target, self.old, self.target, self.target, self.target]
+                self.mark.assert_not_called()
+            self.api.side_effect = [self.old, self.target, self.old, self.target, self.target, self.target]
             recovery.restore()
             verify.assert_called_with(self.prior, restored=True)
-            api.assert_any_call('releases/1', '-X', 'PATCH', '-f', 'make_latest=true')
-            self.assertFalse(any('DELETE' in c.args for c in api.call_args_list))
-            mark.assert_called_once()
-            with patch.dict(os.environ, SWITCH='success'):
-                recovery.report()
-                self.assertIn('Restored ' + PREV, issue.call_args.args[1])
+            self.api.assert_any_call('releases/1', '-X', 'PATCH', '-f', 'make_latest=true')
+            self.assertFalse(any('DELETE' in c.args for c in self.api.call_args_list))
+            self.mark.assert_called_once()
+            self.markers.return_value = [dict(context='ship/restored/5')] * 2
+            self.api.side_effect = [self.old, self.target]
+            with self.assertRaisesRegex(common.Blocked, 'Already'):
+                recovery.restore()
 
-    def test_digest_mismatch_stops_before_patch(self):
+    def test_rollback_reports_red_with_summary_for_both_outcomes(self):
+        for result, phrase in [('failure', 'Could not verify'), ('success', 'Restored ' + PREV)]:
+            with patch.dict(os.environ, SWITCH=result), self.assertRaisesRegex(common.Blocked, 'rollback'):
+                recovery.report()
+            self.assertIn(phrase, (self.tmp / 'summary').read_text())
+
+    @patch.object(recovery, 'approved', return_value=True)
+    def test_digest_mismatch_stops_before_patch(self, approved):
         def wrong(*args):
             Path(args[args.index('-o') + 1]).write_bytes(b'wrong')
             return b'200'
-        with patch.object(recovery, 'run', side_effect=wrong), patch.object(recovery, 'api', return_value=self.target) as api, \
-                patch.object(recovery, 'markers', side_effect=[[self.receipt], []]):
+        with patch.object(recovery, 'run', side_effect=wrong):
             with self.assertRaisesRegex(common.Blocked, 'SHA-256'):
                 recovery.restore()
-            api.assert_called_once_with('releases/1')
-
-    def test_cannot_replace_target_after_probes_or_repeat_completed_rollback(self):
-        other = copy.deepcopy(self.pair)
-        other['previous']['id'] = 2
-        with patch.object(recovery, 'markers', return_value=[self.receipt]), patch.object(recovery, 'verify_downloads') as verify, \
-                patch.object(recovery, 'api', return_value=self.target):
-            with patch.dict(os.environ, PAIR=json.dumps(other)), self.assertRaisesRegex(common.Blocked, 'Changed'):
-                recovery.restore()
-            with self.assertRaisesRegex(common.Blocked, 'Already'):
-                recovery.restore()
-            verify.assert_not_called()
+            self.assertFalse(any('PATCH' in c.args for c in self.api.call_args_list))

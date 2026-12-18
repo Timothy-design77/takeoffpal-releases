@@ -13,16 +13,16 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_common import ARCHIVE, INSTALLERS, RELEASES, file_digest, require
+from release_common import ARCHIVE, INSTALLERS, file_digest, latest_link, require
 
 
 class CustomerFailure(Exception):
     """A specific observed result, never an inferred error from a runner timeout."""
 
 
-def download(name, meta, root):
+def download(tag, name, meta, root):
     dest = root / name
-    url = f'https://github.com/{RELEASES}/releases/latest/download/{name}'
+    url = latest_link(tag, name)
     response = subprocess.run(['curl', '-sSL', '--max-time', '240', '--retry', '2', '-w', '%{http_code}',
                                '-o', str(dest), url], check=True, capture_output=True)
     if response.stdout in (b'404', b'410'):
@@ -91,8 +91,13 @@ def call(session, route, data=None):
     request = urllib.request.Request(origin + '/api/v1/' + route, data=body,
                                      headers={'X-Estimator-Session': session['token'], 'Origin': origin,
                                               'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if route in ('project/create', 'project/open') and error.code == 500:
+            raise CustomerFailure(route)
+        raise
 
 
 def startup(process, path):
@@ -100,13 +105,13 @@ def startup(process, path):
         code = process.poll()
         if code is not None:
             # External termination and resource pressure are not app failures.
-            require(code not in (-9, -15, 137, 143), 'Process killed')
+            require(code not in (0, -9, -15, 137, 143), 'No confirmed startup failure')
             raise CustomerFailure('startup')
         if path.exists() and path.stat().st_size:
-            session = json.loads(path.read_bytes())
             try:
+                session = json.loads(path.read_bytes())
                 status = call(session, 'startup')['status']
-            except urllib.error.URLError:
+            except (urllib.error.URLError, json.JSONDecodeError):
                 status = None
             if status == 'ready':
                 return session
@@ -132,8 +137,11 @@ def exercise(command, root, key):
     require(key, 'Missing test key')
     for attempt in (1, 2):
         path = root / f'session-{attempt}.json'
-        with subprocess.Popen([*command, '--new-window', '--session-file', str(path)],
-                              cwd=Path(command[0]).parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        cwd = Path(command[0]).parent
+        if cwd.name == 'runtime':
+            cwd = cwd.parent
+        with subprocess.Popen([*command, '--no-browser', '--port', '0', '--new-window', '--session-file', str(path)],
+                              cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               env={**os.environ, 'APPIMAGE_EXTRACT_AND_RUN': '1'}) as app:
             try:
                 session = startup(app, path)
@@ -156,14 +164,15 @@ def exercise(command, root, key):
 
 def probe():
     platform = os.environ['PLATFORM']
-    meta = json.loads(os.environ['PAIR'])['current']['assets']
+    current = json.loads(os.environ['PAIR'])['current']
+    meta = current['assets']
     key = os.environ.pop('TAKEOFFPAL_BETA_KEY', '')
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         if platform not in INSTALLERS:
-            download(platform, meta, root)
+            download(current['tag'], platform, meta, root)
             return
-        path = download(ARCHIVE if platform == 'linux' else INSTALLERS[platform], meta, root)
+        path = download(current['tag'], ARCHIVE if platform == 'linux' else INSTALLERS[platform], meta, root)
         exercise(install(platform, path, meta), root, key)
 
 

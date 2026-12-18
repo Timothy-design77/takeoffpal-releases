@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,7 +60,7 @@ def version(tag):
 
 def production(release):
     return (release['draft'] is False and release['prerelease'] is False and release.get('published_at')
-            and TAG.fullmatch(release['tag_name']))
+            and isinstance(release.get('tag_name'), str) and TAG.fullmatch(release['tag_name']))
 
 
 def assets(release):
@@ -107,18 +108,40 @@ def mark(commit, context, description):
             and status['state'] == 'success' and status['creator']['login'] == BOT, 'Receipt not confirmed')
 
 
-def issue(title, body):
-    matches = [i for i in all_items('issues?state=all&per_page=100')
-               if 'pull_request' not in i and i['title'] == title and i['user']['login'] == BOT]
-    if not matches:
-        if body:
-            api('issues', '-f', 'title=' + title, '-f', 'body=' + body)
-        return
-    current = matches[-1]
-    state = 'open' if body else 'closed'
-    if current['state'] != state or (body and body != current['body']):
-        args = ['-f', 'body=' + body] if body else []
-        api(f"issues/{current['number']}", '-X', 'PATCH', '-f', 'state=' + state, *args)
+def jobs(run_id, attempt):
+    pages = api(f'actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100', '--paginate', '--slurp')
+    return [job for page in pages for job in page['jobs']]
+
+
+def workflow_run(name, run_id, attempt):
+    row = api(f'actions/runs/{run_id}/attempts/{attempt}')
+    require(row['path'] == f'.github/workflows/{name}.yml' and row['head_branch'] == 'main'
+            and row['head_repository']['full_name'] == RELEASES and SHA.fullmatch(row['head_sha']),
+            'Unexpected workflow provenance')
+    return row
+
+
+def notice(title, body):
+    summary(f'## {title}\n\n{body}')
+    escaped = title.replace(':', '%3A')
+    print(f'::error title={escaped}::{title}')
+    raise Blocked(title)
+
+
+def latest_link(tag, name, attempts=1):
+    """Follow only the checked first hop. A stale or absent redirect is inconclusive."""
+    direct = f'https://github.com/{RELEASES}/releases/download/{tag}/{name}'
+    url = f'https://github.com/{RELEASES}/releases/latest/download/{name}'
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(10)
+        try:
+            location = run('curl', '-sS', '--max-time', '20', '-o', os.devnull, '-w', '%{redirect_url}', url)
+            if location.decode() == direct:
+                return direct
+        except Blocked:
+            pass
+    raise Blocked('Latest redirect has not settled on the expected release')
 
 
 def summary(message):
