@@ -1,0 +1,80 @@
+name: Auto publish
+on:
+  workflow_run: {workflows: [Build], types: [completed], branches: [main]}
+  push: {branches: [main], paths: ['e2e/**']}
+  schedule: [{cron: '*/10 * * * *'}]
+  workflow_dispatch:
+
+permissions: {}
+concurrency: {group: auto-publish, cancel-in-progress: false}
+
+jobs:
+  find:
+    timeout-minutes: 10
+    if: github.repository == 'Timothy-design77/takeoffpal-releases' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    permissions: {contents: write, statuses: read, actions: read, pull-requests: read}
+    outputs: {snapshot: "${{ steps.find.outputs.snapshot }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 0}
+      - id: find
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: python3 -I .github/auto_publish.py find
+
+  gate:
+    timeout-minutes: 10
+    needs: find
+    if: needs.find.outputs.snapshot != ''
+    runs-on: ubuntu-latest
+    environment: release-gate
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        id: estimator
+        with:
+          app-id: ${{ vars.ESTIMATOR_GATE_APP_ID }}
+          private-key: ${{ secrets.ESTIMATOR_GATE_APP_KEY }}
+          owner: Timothy-design77
+          repositories: Estimator
+          permission-contents: read
+          permission-checks: read
+          permission-statuses: read
+          permission-pull-requests: read
+          permission-issues: read
+      - env:
+          GH_TOKEN: ${{ steps.estimator.outputs.token }}
+          SNAPSHOT: ${{ needs.find.outputs.snapshot }}
+        run: python3 -I .github/estimator_gate.py --decide
+
+  reserve:
+    timeout-minutes: 5
+    needs: [find, gate]
+    runs-on: ubuntu-latest
+    permissions: {contents: write, statuses: write, actions: read}
+    outputs: {ok: "${{ steps.reserve.outputs.ok }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.find.outputs.snapshot }}
+        run: python3 -I .github/auto_publish.py reserve
+
+  ship:
+    needs: [find, reserve]
+    if: needs.reserve.outputs.ok == 'true'
+    concurrency: ship
+    permissions: {contents: write}
+    uses: ./.github/workflows/ship.yml
+    secrets:
+      TAKEOFFPAL_BETA_KEY: ${{ secrets.TAKEOFFPAL_BETA_KEY }}
+    with:
+      tag: ${{ fromJSON(needs.find.outputs.snapshot).pins.tag }}
+      commit: ${{ fromJSON(needs.find.outputs.snapshot).pins.commit }}
+      release_id: ${{ fromJSON(needs.find.outputs.snapshot).pins.release_id }}
+      assets_digest: ${{ fromJSON(needs.find.outputs.snapshot).pins.assets_digest }}
+      latest_id: ${{ fromJSON(needs.find.outputs.snapshot).pins.latest_id }}
